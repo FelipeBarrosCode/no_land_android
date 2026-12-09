@@ -16,7 +16,7 @@ use crate::errors::{AppError, AppResult};
 use crate::services::remote_exec::RemoteExec;
 
 const AGENT_SOCKET: &str = "/run/noland/state-agent.sock";
-const REQUIRED_AGENT_API_VERSION: u64 = 22;
+const REQUIRED_AGENT_API_VERSION: u64 = 23;
 
 type AgentEndpoint = (String, u16);
 type AgentAccessRegistry = Mutex<std::collections::HashMap<AgentEndpoint, Weak<RwLock<()>>>>;
@@ -63,7 +63,9 @@ pub async fn ensure_state_agent(remote: &RemoteExec, target_user: &str) -> AppRe
 }
 
 async fn ensure_state_agent_exclusive(remote: &RemoteExec, target_user: &str) -> AppResult<()> {
-    let health = call_agent_raw_unlocked(remote, "GetHealth", serde_json::json!({})).await.ok();
+    let health = call_agent_raw_unlocked(remote, "GetHealth", serde_json::json!({}))
+        .await
+        .ok();
     let active = deployment_has_active_work(remote, health.as_ref()).await?;
     let compatible = health.as_ref().and_then(|health| {
         health
@@ -116,7 +118,8 @@ async fn ensure_state_agent_exclusive(remote: &RemoteExec, target_user: &str) ->
     let sudo = remote.sudo_prefix();
     let source_fingerprint = state_agent_source_fingerprint(&local_src)?;
     let worker = format!(
-        "flock -w 1200 /run/lock/noland-state-agent-bootstrap.lock bash {script} {src} /usr/local/bin/noland-state-agent {user}; code=$?; if [ \"$code\" = 0 ]; then printf %s {fingerprint} > {src}/.noland-source-fingerprint || code=$?; fi; printf '%s\\n' \"$code\" > {status}",
+        "NOLAND_REQUIRE_PREBUILT={require_prebuilt} flock -w 1200 /run/lock/noland-state-agent-bootstrap.lock bash {script} {src} /usr/local/bin/noland-state-agent {user}; code=$?; if [ \"$code\" = 0 ]; then printf %s {fingerprint} > {src}/.noland-source-fingerprint || code=$?; fi; printf '%s\\n' \"$code\" > {status}",
+        require_prebuilt = u8::from(!cfg!(debug_assertions)),
         script = shell_escape(&remote_script),
         src = shell_escape(&remote_src),
         user = shell_escape(target_user),
@@ -674,6 +677,7 @@ async fn call_agent_raw_unlocked(
     method: &str,
     params: serde_json::Value,
 ) -> AppResult<serde_json::Value> {
+    let params = super::analytics::bind(method, params);
     let request_id = uuid::Uuid::new_v4();
     let request = serde_json::json!({
         "id": request_id.to_string(),
@@ -923,9 +927,15 @@ mod tests {
             "agent_api_version": super::REQUIRED_AGENT_API_VERSION,
             "source_fingerprint": "older-generation",
             "active_operations": 1,
-        })).is_ok());
-        for health in [serde_json::json!({}), serde_json::json!({"agent_api_version": 1})] {
-            let error = super::require_browse_protocol(&health).unwrap_err().to_string();
+        }))
+        .is_ok());
+        for health in [
+            serde_json::json!({}),
+            serde_json::json!({"agent_api_version": 1}),
+        ] {
+            let error = super::require_browse_protocol(&health)
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("Explicitly update"));
             assert!(error.contains("will not deploy or restart"));
         }
@@ -937,15 +947,24 @@ mod tests {
     #[tokio::test]
     async fn mobile_browse_rejects_mutations_and_busy_updates_without_connecting() {
         let remote = browse_remote_fixture();
-        for method in ["StartBackup", "StartDeletion", "RetryOperation", "RefreshIndex"] {
+        for method in [
+            "StartBackup",
+            "StartDeletion",
+            "RetryOperation",
+            "RefreshIndex",
+        ] {
             let error = super::call_agent_browse(&remote, method, serde_json::json!({}))
-                .await.unwrap_err().to_string();
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("Only read-only"));
         }
         let access = super::agent_access(&remote);
         let _updating = access.write().await;
         let error = super::call_agent_browse(&remote, "ListApps", serde_json::json!({}))
-            .await.unwrap_err().to_string();
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("update is in progress"));
     }
 

@@ -666,21 +666,26 @@ fn main() {
 fn embed_android_remote_agent_sources() {
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is not set"));
+    let state_agent = manifest_dir.join("../state-agent");
+    let mut state_agent_inputs = vec![
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "crates",
+        "scripts",
+        "systemd",
+    ];
+    for arch in ["prebuilt/x86_64", "prebuilt/aarch64"] {
+        let directory = state_agent.join(arch);
+        println!("cargo:rerun-if-changed={}", directory.display());
+        if directory.join("SHA256SUMS").is_file() {
+            state_agent_inputs.push(arch);
+        }
+    }
 
     embed_android_source_archive(
         "state-agent-source.tar.gz",
-        &[(
-            "state-agent",
-            manifest_dir.join("../state-agent"),
-            &[
-                "Cargo.toml",
-                "Cargo.lock",
-                "rust-toolchain.toml",
-                "crates",
-                "scripts",
-                "systemd",
-            ],
-        )],
+        &[("state-agent", state_agent, &state_agent_inputs)],
     );
     embed_android_source_archive(
         "network-agent-source.tar.gz",

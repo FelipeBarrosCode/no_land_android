@@ -8,6 +8,8 @@ import type {
   SharedStorageObjectEntry,
 } from "../../lib/types";
 import { StorageBrowseStatus } from "./StorageBrowseStatus";
+import { StorageAnalyticsOption } from "./StorageAnalyticsOption";
+import { StorageTransferProviderSelect } from "./StorageTransferProviderSelect";
 import { useStorageBrowse } from "./useStorageBrowse";
 
 interface Props {
@@ -18,6 +20,7 @@ interface Props {
   onLoadObjects: (instanceId: number) => Promise<SharedStorageObjectEntry[] | null>;
   onConfirmExport: (
     selectedPaths: string[],
+    persistAnalytics?: boolean,
   ) => Promise<void>;
   onRefreshIndexing?: (instanceId: number) => Promise<void>;
 }
@@ -50,6 +53,8 @@ export function SharedStorageExportModal({
   const browse = useStorageBrowse(open, instanceId, "remote_pc");
   const entries = browse.entries;
   const [loading, setLoading] = useState(false);
+  const [persistAnalytics, setPersistAnalytics] = useState(false);
+  useEffect(() => { setPersistAnalytics(false); }, [open, instanceId]);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ "/": true });
   const [pendingAction, setPendingAction] = useState<BlockingActionState | null>(null);
@@ -112,6 +117,8 @@ export function SharedStorageExportModal({
           <Button variant="ghost" onClick={onClose} disabled={busy || loading}>{translate("generated.7d9eb7acb13e2462")}</Button>
         </div>
         <ModalBody className="px-5 py-4">
+          <StorageTransferProviderSelect disabled={busy || loading} />
+          <StorageAnalyticsOption checked={persistAnalytics} disabled={busy || loading} onChange={setPersistAnalytics} />
           <StorageBrowseStatus {...browse} onRefresh={browse.reload} onPrepareHelper={browse.prepareHelper} />
           {loading || (!browse.snapshot && browse.refreshing) ? (
             pendingAction ? <BlockingLoaderOverlay action={pendingAction} inline className="max-w-none p-4" /> : <p className="text-[1.2rem] text-[#b4c8de]">{translate("generated.db69feb354d65693")}</p>
@@ -177,7 +184,7 @@ export function SharedStorageExportModal({
                   progress: null,
                   startedAt: Date.now()
                 });
-                await onConfirmExport(selectedPaths);
+                await onConfirmExport(selectedPaths, persistAnalytics);
                 setPendingAction(null);
               }}
             >

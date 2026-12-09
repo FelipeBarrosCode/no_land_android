@@ -46,6 +46,9 @@ env:
   ANDROID_CMAKE_VERSION: "3.22.1"
 
 jobs:
+  remote-agents:
+    uses: ./.github/workflows/_remote-agents.yml
+
   validation:
     if: github.event_name != 'pull_request'
     uses: ./.github/workflows/release.yml
@@ -82,9 +85,10 @@ jobs:
 
   build:
     name: Build ${{ matrix.abi }} debug APK
-    needs: [version, validation]
+    needs: [version, validation, remote-agents]
     if: >-
       always() && needs.version.result == 'success' &&
+      needs.remote-agents.result == 'success' &&
       (needs.validation.result == 'success' || github.event_name == 'pull_request')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -152,6 +156,18 @@ jobs:
           key: android-${{ matrix.abi }}-ndk-${{ env.ANDROID_NDK_VERSION }}-cmake-${{ env.ANDROID_CMAKE_VERSION }}
       - name: Install JavaScript dependencies
         run: npm ci
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: remote-agents-x86_64
+          path: state-agent/prebuilt/x86_64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: remote-agents-aarch64
+          path: state-agent/prebuilt/aarch64
+      - name: Verify bundled rental agents
+        run: |
+          (cd state-agent/prebuilt/x86_64 && sha256sum -c SHA256SUMS)
+          (cd state-agent/prebuilt/aarch64 && sha256sum -c SHA256SUMS)
       - name: Validate Android source and shared frontend
         run: |
           npm run check:android

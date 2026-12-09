@@ -23,6 +23,7 @@ pub enum SharedStorageStatus {
     NotConfigured,
     AuthenticationRequired,
     Testing,
+    DestinationSetupRequired,
     Connected,
     Expired,
     Invalid,
@@ -63,6 +64,7 @@ pub enum StorageCredential {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageProvider {
+    FastStore,
     AmazonS3,
     BackblazeB2,
     CloudflareR2,
@@ -82,6 +84,7 @@ pub enum StorageProvider {
 impl StorageProvider {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::FastStore => "FastStore",
             Self::AmazonS3 => "Amazon S3",
             Self::BackblazeB2 => "Backblaze B2",
             Self::CloudflareR2 => "Cloudflare R2",
@@ -101,7 +104,8 @@ impl StorageProvider {
 
     pub fn category(&self) -> StorageProviderCategory {
         match self {
-            Self::AmazonS3
+            Self::FastStore
+            | Self::AmazonS3
             | Self::BackblazeB2
             | Self::CloudflareR2
             | Self::Wasabi
@@ -204,4 +208,7 @@ pub struct ProfileReference {
     pub prefix: Option<String>,
     #[serde(default)]
     pub active: bool,
+    /// An explicit destination setup completed and verified the saved profile.
+    #[serde(default)]
+    pub destination_ready: bool,
 }

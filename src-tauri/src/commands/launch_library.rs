@@ -205,6 +205,7 @@ async fn run_launch(
             app_id,
             &bundle_id,
             "complete_application",
+            None,
         )
         .await
         .map_err(|error| format!("Could not restore {}: {error}", entry.item.display_name))?;
@@ -217,6 +218,7 @@ async fn run_launch(
                 app_id,
                 overlay_bundle_id,
                 "personal_state",
+                None,
             )
             .await
             .map_err(|error| {

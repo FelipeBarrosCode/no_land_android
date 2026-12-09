@@ -1,4 +1,4 @@
-//! Desktop-only UDP transport for the existing authenticated Docker QUIC relay.
+//! UDP transport for the existing authenticated Docker QUIC relay.
 use std::{
     io::{self, BufRead, Read},
     net::{Ipv4Addr, SocketAddr},
@@ -6,8 +6,8 @@ use std::{
     time::Duration,
 };
 
+use crate::turn_bridge::udp_turn_server_address;
 use anyhow::{ensure, Context, Result};
-use noland_network_agent::turn_bridge::udp_turn_server_address;
 use quinn::{Endpoint, EndpointConfig, TokioRuntime};
 use serde::Deserialize;
 use tokio::{net::UdpSocket, sync::oneshot, time::timeout};
@@ -67,6 +67,25 @@ pub async fn handoff() -> Result<(Credentials, oneshot::Receiver<()>)> {
 }
 
 impl Credentials {
+    pub fn new(
+        url: String,
+        username: String,
+        credential: String,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Self> {
+        ensure!(
+            !username.is_empty() && !credential.is_empty(),
+            "Missing TURN credentials"
+        );
+        udp_turn_server_address(&url)?;
+        Ok(Self {
+            url,
+            username,
+            credential,
+            expires_at,
+        })
+    }
+
     pub fn remaining(&self) -> Result<Duration> {
         (self.expires_at - chrono::Utc::now())
             .to_std()
@@ -136,9 +155,7 @@ pub async fn forward(relay: &impl Conn, proxy: &UdpSocket, peer: SocketAddr) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noland_network_agent::docker_relay::{
-        desktop_client_config, server_config, TlsIdentity, SERVER_NAME,
-    };
+    use crate::docker_relay::{desktop_client_config, server_config, TlsIdentity, SERVER_NAME};
     use noland_network_contracts::docker_stream::DOCKER_REQUIRED_DATAGRAM_CAPACITY;
     use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};

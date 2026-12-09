@@ -397,13 +397,14 @@ async fn load_frozen(
     let started = Instant::now();
     let result = match frozen.target {
         BrowseTarget::Cloud => {
-            let active = frozen.active.as_ref().expect("cloud profile");
+            let mut active = frozen.active.as_ref().expect("cloud profile").clone();
+            super::faststore::authorize(&mut active, true).await?;
             let key_hex = BrowseKeyHex(
                 hex::encode(frozen.master.as_ref().expect("cloud key").0.as_slice()).into_bytes(),
             );
             let catalog = SharedStorageManager::browse_agent_catalog(
                 &remote,
-                active,
+                &active,
                 std::str::from_utf8(&key_hex.0).expect("hex encoding"),
             )
             .await;
@@ -531,7 +532,8 @@ async fn load_local_metadata(
 ) -> AppResult<Vec<SharedStorageObjectEntry>> {
     use noland_storage::SharedStorageProvider;
     let started = Instant::now();
-    let active = frozen.active.as_ref().expect("cloud profile");
+    let mut active = frozen.active.as_ref().expect("cloud profile").clone();
+    super::faststore::authorize(&mut active, true).await?;
     let master = frozen.master.as_ref().expect("cloud key");
     let session = mint_ephemeral_session(
         &active.profile.provider,
@@ -639,12 +641,18 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_helper_preparation_needs_connection_inputs_but_not_repository_secrets() {
+        use crate::models::app_state::ProvisionedServerState;
+
+        let instance_id = 9_999_981;
         let mut state = PersistedAppState::default();
         state.credentials.vast_api_key = "fixture-account".into();
+        state
+            .provisioned_servers
+            .push(ProvisionedServerState::new(instance_id));
         // No SSH identity: reject locally without a provider request, tool
         // installation, a state-file read or creating a repository key.
         let context = context(state);
-        let error = prepare_helper(&context, 9_999_981).await.unwrap_err();
+        let error = prepare_helper(&context, instance_id).await.unwrap_err();
         assert!(error.to_string().contains("SSH identity is unavailable"));
         assert!(context
             .state
@@ -690,6 +698,7 @@ mod tests {
             bucket: None,
             prefix: None,
             active: true,
+            destination_ready: true,
         });
         state.shared_storage_credentials.repository_key_hex = hex::encode([7; 32]);
         state.shared_storage_credentials.profiles.insert(
@@ -813,6 +822,7 @@ mod tests {
                 .refresh(before.scope.clone(), revision, |_| async {
                     Ok(vec![SharedStorageObjectEntry {
                         path: "/catalog/private".into(),
+                        upload_unavailable_reason: None,
                         name: "private".into(),
                         parent_path: "/catalog".into(),
                         is_dir: true,
@@ -858,6 +868,7 @@ mod tests {
             .refresh(before.scope.clone(), revision, |_| async {
                 Ok(vec![SharedStorageObjectEntry {
                     path: "/apps/private".into(),
+                    upload_unavailable_reason: None,
                     name: "last known".into(),
                     parent_path: "/apps".into(),
                     is_dir: true,

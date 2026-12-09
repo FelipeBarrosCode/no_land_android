@@ -142,10 +142,12 @@ interface Props {
   onSaveInstanceStorageSelected: (
     instanceId: number,
     selectedPaths: string[],
+    persistAnalytics?: boolean,
   ) => Promise<string | null>;
   onSyncInstanceStorage: (
     instanceId: number,
     selectedPaths: string[],
+    persistAnalytics?: boolean,
   ) => Promise<string | null>;
   onListSyncableStorageObjects: (
     instanceId: number,
@@ -374,17 +376,18 @@ export function DashboardScreen({
     setSyncInstanceId(instanceId);
   }
 
-  async function handleSyncSelection(selectedPaths: string[]) {
+  async function handleSyncSelection(selectedPaths: string[], persistAnalytics = false) {
     if (syncInstanceId === null) {
       return;
     }
 
-    await onSyncInstanceStorage(syncInstanceId, selectedPaths);
+    await onSyncInstanceStorage(syncInstanceId, selectedPaths, persistAnalytics);
     setSyncInstanceId(null);
   }
 
   async function handleExportSelection(
     selectedPaths: string[],
+    persistAnalytics = false,
   ) {
     if (exportInstanceId === null) {
       return;
@@ -393,6 +396,7 @@ export function DashboardScreen({
     await onSaveInstanceStorageSelected(
       exportInstanceId,
       selectedPaths,
+      persistAnalytics,
     );
     setExportInstanceId(null);
   }

@@ -1,8 +1,12 @@
 pub mod agent_handoff;
 pub mod agent_runtime;
+pub mod analytics;
 pub mod browse;
 mod browse_cache;
+pub(crate) mod bucket_access;
 mod deletion;
+mod drive_destination;
+pub(crate) mod faststore;
 mod operation_monitor;
 mod operation_submission;
 

@@ -1427,5 +1427,8 @@
   "feedback.metrics.sessionCount": " · {count} sessions",
   "feedback.metrics.eligibleCount": " · {count} eligible No Land sessions",
   "feedback.sort.vastDescending": "Vast reliability: high to low",
-  "feedback.sort.vastAscending": "Vast reliability: low to high"
+  "feedback.sort.vastAscending": "Vast reliability: low to high",
+  "generated.2ec3eb563477a32a": "Cloud Storage",
+  "generated.fb3a504381de3b14": "Cloud Storage Overview",
+  "generated.9e83165e2700b8bc": "How to use cloud storage"
 }

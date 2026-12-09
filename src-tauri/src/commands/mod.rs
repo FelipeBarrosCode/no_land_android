@@ -20,10 +20,11 @@ pub use self::launch_library::{
     launch_instance_software, update_igdb_credentials,
 };
 pub use self::shared_storage::{
-    begin_oauth_authorization, cancel_oauth_authorization, complete_oauth_authorization,
-    disconnect_shared_storage_profile, get_shared_storage_profiles, list_storage_providers,
-    save_static_provider_credentials, set_active_shared_storage_profile,
-    test_shared_storage_connection,
+    begin_oauth_authorization, cancel_oauth_authorization, check_shared_storage_bucket_access,
+    complete_oauth_authorization, connect_faststore_repository, disconnect_shared_storage_profile,
+    get_shared_storage_profiles, list_storage_providers, quicksave_staging_connect,
+    quicksave_staging_disconnect, quicksave_staging_status, save_static_provider_credentials,
+    set_active_shared_storage_profile, test_shared_storage_connection,
 };
 
 use std::{
@@ -4436,13 +4437,17 @@ pub async fn sync_instance_from_shared_storage_selected(
     instance_id: u64,
     payload: crate::models::app_state::SharedStorageSyncSelectionRequest,
 ) -> Result<String, FrontendError> {
-    InstanceLifecycleService::sync_instance_from_shared_storage_selected(
-        context.inner(),
-        instance_id,
-        payload.selected_paths,
-    )
-    .await
-    .map_err(Into::into)
+    crate::services::shared_storage::analytics::PERSIST_ANALYTICS
+        .scope(
+            payload.persist_analytics,
+            InstanceLifecycleService::sync_instance_from_shared_storage_selected(
+                context.inner(),
+                instance_id,
+                payload.selected_paths,
+            ),
+        )
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -4461,13 +4466,17 @@ pub async fn save_instance_to_shared_storage_selected(
     instance_id: u64,
     payload: crate::models::app_state::SharedStorageBackupSelectionRequest,
 ) -> Result<String, FrontendError> {
-    InstanceLifecycleService::save_instance_to_shared_storage_selected(
-        context.inner(),
-        instance_id,
-        payload.selected_paths,
-    )
-    .await
-    .map_err(Into::into)
+    crate::services::shared_storage::analytics::PERSIST_ANALYTICS
+        .scope(
+            payload.persist_analytics,
+            InstanceLifecycleService::save_instance_to_shared_storage_selected(
+                context.inner(),
+                instance_id,
+                payload.selected_paths,
+            ),
+        )
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]

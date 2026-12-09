@@ -1079,12 +1079,16 @@ pub enum SharedStorageBrowseFreshness {
 #[serde(rename_all = "camelCase")]
 pub struct SharedStorageSyncSelectionRequest {
     pub selected_paths: Vec<String>,
+    #[serde(default)]
+    pub persist_analytics: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedStorageBackupSelectionRequest {
     pub selected_paths: Vec<String>,
+    #[serde(default)]
+    pub persist_analytics: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

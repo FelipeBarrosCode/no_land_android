@@ -70,6 +70,7 @@ pub struct PinnedHost {
     host: String,
     port: u16,
     path: PathBuf,
+    enroll: bool,
 }
 
 impl client::Handler for PinnedHost {
@@ -86,6 +87,7 @@ impl client::Handler for PinnedHost {
             .map_err(|_| russh::Error::Inconsistent)?;
         match known_hosts::check_known_hosts_path(&self.host, self.port, &key, &self.path) {
             Ok(true) => Ok(true),
+            Ok(false) if !self.enroll => Ok(false),
             Ok(false) => {
                 known_hosts::learn_known_hosts_path(&self.host, self.port, &key, &self.path)?;
                 #[cfg(unix)]
@@ -102,6 +104,10 @@ impl client::Handler for PinnedHost {
 
 impl Connection {
     pub async fn connect(&self) -> Result<Session, Error> {
+        self.connect_with_host_policy(true).await
+    }
+
+    async fn connect_with_host_policy(&self, enroll: bool) -> Result<Session, Error> {
         tokio::time::timeout(Duration::from_secs(10), async {
             let config = Arc::new(client::Config {
                 inactivity_timeout: None,
@@ -120,6 +126,7 @@ impl Connection {
                     host: self.host.clone(),
                     port: self.port,
                     path: self.known_hosts.clone(),
+                    enroll,
                 },
             )
             .await?;
@@ -139,6 +146,24 @@ impl Connection {
         .map_err(|_| Error::Timeout)?
     }
 
+    /// Open an exec channel without a terminal or implicit EOF. The caller
+    /// holds both handles until the remote supervisor should exit.
+    pub async fn open_pinned_exec(
+        &self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<(Session, SessionChannel), Error> {
+        tokio::time::timeout(timeout, async {
+            let session = self.connect_with_host_policy(false).await?;
+            let mut channel = session.channel_open_session().await?;
+            channel.exec(true, command).await?;
+            expect_success(&mut channel, "command execution").await?;
+            Ok((session, channel))
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
     /// Apply one deadline to connect, authenticate, stdin, and command completion.
     /// Never replay a command after dispatch: a dropped reply may follow a committed mutation.
     pub async fn exec(
@@ -147,9 +172,30 @@ impl Connection {
         stdin: Option<Vec<u8>>,
         limit: Option<Duration>,
     ) -> Result<ExecOutput, Error> {
+        self.exec_with_host_policy(command, stdin, limit, true)
+            .await
+    }
+
+    pub async fn exec_pinned(
+        &self,
+        command: &str,
+        stdin: Option<Vec<u8>>,
+        limit: Duration,
+    ) -> Result<ExecOutput, Error> {
+        self.exec_with_host_policy(command, stdin, Some(limit), false)
+            .await
+    }
+
+    async fn exec_with_host_policy(
+        &self,
+        command: &str,
+        stdin: Option<Vec<u8>>,
+        limit: Option<Duration>,
+        enroll: bool,
+    ) -> Result<ExecOutput, Error> {
         let started = Instant::now();
         let operation = async {
-            let session = self.connect().await?;
+            let session = self.connect_with_host_policy(enroll).await?;
             let result = async {
                 let mut channel = session.channel_open_session().await?;
                 channel.exec(true, command).await?;
