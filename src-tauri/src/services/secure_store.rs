@@ -1,4 +1,4 @@
-//! Protected FastStore account storage. Existing provider vaults remain separate.
+//! Protected account storage without changing the persisted state vault.
 use crate::errors::{AppError, AppResult};
 
 #[cfg(not(target_os = "android"))]
@@ -38,7 +38,7 @@ pub(super) fn put(service: &str, account: &str, value: &str) -> AppResult<()> {
         .map_err(|error| AppError::SecureStorage(error.to_string()))?;
     if get(service, account)?.as_deref() != Some(value) {
         return Err(AppError::SecureStorage(
-            "Could not verify the protected FastStore credential".into(),
+            "Could not verify the protected credential".into(),
         ));
     }
     Ok(())
@@ -54,7 +54,7 @@ pub(super) fn delete(service: &str, account: &str) -> AppResult<()> {
     }
     if get(service, account)?.is_some() {
         return Err(AppError::SecureStorage(
-            "Could not verify removal of the protected FastStore credential".into(),
+            "Could not verify removal of the protected credential".into(),
         ));
     }
     Ok(())

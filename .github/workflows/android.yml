@@ -49,6 +49,10 @@ jobs:
   remote-agents:
     uses: ./.github/workflows/_remote-agents.yml
 
+  docker-artifacts:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/_docker-artifacts.yml
+
   validation:
     if: github.event_name != 'pull_request'
     uses: ./.github/workflows/release.yml
@@ -85,10 +89,11 @@ jobs:
 
   build:
     name: Build ${{ matrix.abi }} debug APK
-    needs: [version, validation, remote-agents]
+    needs: [version, validation, remote-agents, docker-artifacts]
     if: >-
       always() && needs.version.result == 'success' &&
       needs.remote-agents.result == 'success' &&
+      (needs.docker-artifacts.result == 'success' || needs.docker-artifacts.result == 'skipped') &&
       (needs.validation.result == 'success' || github.event_name == 'pull_request')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -157,6 +162,11 @@ jobs:
       - name: Install JavaScript dependencies
         run: npm ci
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: needs.docker-artifacts.result == 'success'
+        with:
+          name: docker-rental-linux-x86_64
+          path: streaming-images/vast-docker/bundled/linux-x86_64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: remote-agents-x86_64
           path: state-agent/prebuilt/x86_64
@@ -181,6 +191,8 @@ jobs:
       - name: Generate the Tauri Android project
         run: npm run tauri:android:init
       - name: Build ${{ matrix.abi }} debug APK
+        env:
+          NOLAND_DOCKER_TEST_BUILD: ${{ needs.docker-artifacts.result == 'success' && '1' || '0' }}
         run: npx tauri android build --debug --target ${{ matrix.target }} --config src-tauri/tauri.android.conf.json
       - name: Stage APK and checksum
         shell: bash

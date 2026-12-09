@@ -16,6 +16,8 @@ pub(crate) mod docker_pairing;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) mod docker_play;
 #[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) mod docker_provisioning;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) mod docker_stream_transport;
 pub mod feedback;
 pub mod health_check;

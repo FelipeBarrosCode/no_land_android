@@ -4,7 +4,6 @@ use std::{
 };
 
 use chrono::{Duration, Utc};
-use keyring::Entry;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -118,21 +117,17 @@ pub fn load_secret() -> AppResult<Option<(String, String)>> {
     {
         return Ok(cached);
     }
-    let entry = keyring_entry()?;
-    let result = match entry.get_password() {
-        Ok(serialized) => {
-            let secret: StoredTurnSecret = serde_json::from_str(&serialized).map_err(|error| {
-                AppError::State(format!(
-                    "Stored Cloudflare TURN credentials are invalid: {error}"
-                ))
-            })?;
-            Ok(Some((secret.key_id, secret.api_token)))
-        }
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(AppError::State(format!(
-            "Could not read Cloudflare TURN credentials from secure storage: {error}"
-        ))),
-    };
+    let result = super::secure_store::get(KEYRING_SERVICE, KEYRING_ACCOUNT).and_then(|value| {
+        value
+            .map(|serialized| {
+                serde_json::from_str::<StoredTurnSecret>(&serialized)
+                    .map(|secret| (secret.key_id, secret.api_token))
+                    .map_err(|_| {
+                        AppError::State("Stored Cloudflare TURN credentials are invalid".into())
+                    })
+            })
+            .transpose()
+    });
     match result {
         Ok(value) => {
             if let Ok(mut guard) = cache.lock() {
@@ -150,13 +145,7 @@ pub fn store_secret(key_id: &str, api_token: &str) -> AppResult<()> {
         api_token: api_token.to_string(),
     };
     let serialized = serde_json::to_string(&secret)?;
-    keyring_entry()?
-        .set_password(&serialized)
-        .map_err(|error| {
-            AppError::State(format!(
-                "Could not save Cloudflare TURN credentials in secure storage: {error}"
-            ))
-        })?;
+    super::secure_store::put(KEYRING_SERVICE, KEYRING_ACCOUNT, &serialized)?;
 
     // Force the read-back to consult the keychain after replacing credentials.
     if let Ok(mut guard) = CACHED_SECRET.get_or_init(|| Mutex::new(None)).lock() {
@@ -186,25 +175,11 @@ pub fn store_secret(key_id: &str, api_token: &str) -> AppResult<()> {
 }
 
 pub fn delete_secret() -> AppResult<()> {
-    let entry = keyring_entry()?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(AppError::State(format!(
-            "Could not remove Cloudflare TURN credentials from secure storage: {error}"
-        ))),
-    }?;
+    super::secure_store::delete(KEYRING_SERVICE, KEYRING_ACCOUNT)?;
     if let Ok(mut guard) = CACHED_SECRET.get_or_init(|| Mutex::new(None)).lock() {
         *guard = Some(None);
     }
     Ok(())
-}
-
-fn keyring_entry() -> AppResult<Entry> {
-    Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).map_err(|error| {
-        AppError::State(format!(
-            "Could not access secure storage for Cloudflare TURN credentials: {error}"
-        ))
-    })
 }
 
 pub async fn generate_credentials(

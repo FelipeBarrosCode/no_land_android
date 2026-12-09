@@ -1,0 +1,23 @@
+name: Docker rental provisioning bundle
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+      - name: Build and verify Linux Docker provisioning payloads
+        run: bash scripts/ci/build-docker-artifacts.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: docker-rental-linux-x86_64
+          path: streaming-images/vast-docker/bundled/linux-x86_64
+          if-no-files-found: error
+          retention-days: 3

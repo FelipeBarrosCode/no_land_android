@@ -28,11 +28,15 @@ use crate::{
     },
 };
 
+pub(crate) fn enabled() -> bool {
+    cfg!(debug_assertions) && super::docker_provisioning::bundled()
+}
+
 pub(crate) async fn owned_rental(
     context: &AppContext,
     instance_id: u64,
 ) -> AppResult<(PersistedAppState, VastInstance)> {
-    if !cfg!(debug_assertions) {
+    if !enabled() {
         return Err(AppError::InvalidInput(
             "Docker test rentals require a development build".into(),
         ));

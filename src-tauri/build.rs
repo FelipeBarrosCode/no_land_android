@@ -222,7 +222,63 @@ fn link_android_compiler_runtime(target: &str) {
     println!("cargo:rustc-link-lib=static={library}");
 }
 
+fn embed_mobile_docker_artifacts() {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let bundle = manifest.join("../streaming-images/vast-docker/bundled/linux-x86_64");
+    let manifest_file = bundle.join("SHA256SUMS");
+    println!("cargo:rerun-if-env-changed=NOLAND_DOCKER_TEST_BUILD");
+    println!("cargo:rerun-if-changed={}", manifest_file.display());
+    let mut source = String::from("const ARTIFACTS: &[(&str, &[u8], &str)] = &[\n");
+    if env::var("NOLAND_DOCKER_TEST_BUILD").as_deref() == Ok("1") {
+        let checksums = fs::read_to_string(&manifest_file)
+            .expect("missing verified Docker provisioning bundle");
+        for name in [
+            "noland-sunshine-x11-fixed.deb",
+            "noland-docker-relay-diagnostics",
+            "proot",
+            "noland-runtime",
+            "proot-audit",
+        ] {
+            let mut digests = checksums.lines().filter_map(|line| {
+                let (digest, file) = line.split_once("  ")?;
+                (file == name).then_some(digest)
+            });
+            let pin = digests
+                .next()
+                .expect("Docker artifact is missing from SHA256SUMS");
+            assert!(
+                digests.next().is_none(),
+                "duplicate Docker artifact checksum"
+            );
+            let path = bundle.join(name);
+            println!("cargo:rerun-if-changed={}", path.display());
+            let size = fs::metadata(&path).expect("missing Docker artifact").len();
+            assert!(
+                (1..=128 * 1024 * 1024).contains(&size),
+                "invalid Docker artifact size"
+            );
+            let bytes = fs::read(&path).expect("cannot read Docker artifact");
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&bytes)),
+                pin,
+                "Docker artifact checksum mismatch"
+            );
+            source.push_str(&format!("({name:?}, include_bytes!({path:?}), {pin:?}),\n"));
+        }
+    }
+    source.push_str("];\n");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    fs::write(out.join("mobile-docker-artifacts.rs"), source)
+        .expect("write Docker bundle manifest");
+}
+
 fn main() {
+    if matches!(
+        env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("ios" | "android")
+    ) {
+        embed_mobile_docker_artifacts();
+    }
     println!("cargo:rustc-check-cfg=cfg(noland_feedback_native_android)");
     println!("cargo:rerun-if-env-changed=NOLAND_FEEDBACK_API_URL");
     println!("cargo:rerun-if-env-changed=NOLAND_SKIP_APP_BUILD_RS");

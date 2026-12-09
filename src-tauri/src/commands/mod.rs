@@ -2577,7 +2577,13 @@ pub async fn resume_provisioning_existing_instance(
                 .into());
             }
             let connection = docker_play::connection(context.inner(), &snapshot, &instance)?;
-            docker_play::verify_container(&connection, instance.id).await?;
+            crate::services::docker_provisioning::provision(
+                context.inner(),
+                &snapshot,
+                &connection,
+                instance.id,
+            )
+            .await?;
             let (_, relay) = docker_play::prepare(
                 context.inner(),
                 moonlight.inner(),
