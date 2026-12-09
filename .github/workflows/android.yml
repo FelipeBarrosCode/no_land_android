@@ -193,6 +193,7 @@ jobs:
       - name: Build ${{ matrix.abi }} debug APK
         env:
           NOLAND_DOCKER_TEST_BUILD: ${{ needs.docker-artifacts.result == 'success' && '1' || '0' }}
+          NODE_ENV: ${{ needs.docker-artifacts.result == 'success' && 'development' || 'production' }}
         run: npx tauri android build --debug --target ${{ matrix.target }} --config src-tauri/tauri.android.conf.json
       - name: Stage APK and checksum
         shell: bash

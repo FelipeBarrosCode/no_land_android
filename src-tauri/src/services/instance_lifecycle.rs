@@ -1016,6 +1016,14 @@ pub async fn build_remote_exec_for_instance(
     let ssh_password = state.ssh.ssh_password.clone();
 
     let instance = vast.get_instance(instance_id).await?;
+    if instance.execution_backend()
+        == Some(noland_network_contracts::runtime_qualification::ExecutionBackend::Docker)
+    {
+        return Err(AppError::InvalidInput(
+            "Use the managed Docker controls for this rental".into(),
+        ));
+    }
+
     let ssh_host = if instance.public_ip.trim().is_empty() {
         instance.ssh_host.clone()
     } else {

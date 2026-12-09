@@ -337,8 +337,11 @@ export function DashboardScreen({
 
 
   async function handlePlayEmbedded(instanceId: number) {
-    await onSetEmbeddedMoonlightPipelineEnabled(instanceId, true);
-    await onLoadEmbeddedMoonlightStatus(instanceId);
+    const rental = rentedInstances.find(instance => instance.instanceId === instanceId);
+    if (rental?.executionBackend !== "docker") {
+      await onSetEmbeddedMoonlightPipelineEnabled(instanceId, true);
+      await onLoadEmbeddedMoonlightStatus(instanceId);
+    }
     const mode = await onStartPlayExisting(instanceId);
     if (mode === "provisioning") {
       navigate("/provisioning");

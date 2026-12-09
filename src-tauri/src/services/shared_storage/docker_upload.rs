@@ -36,7 +36,7 @@ pub(super) struct Agent {
     identity: Option<String>,
 }
 
-pub(super) fn selected_in_state(state: &PersistedAppState, instance_id: u64) -> bool {
+pub(crate) fn selected_in_state(state: &PersistedAppState, instance_id: u64) -> bool {
     state.provisioned_servers.iter().any(|server| {
         server.instance_id == instance_id
             && server.execution_backend == Some(ExecutionBackend::Docker)

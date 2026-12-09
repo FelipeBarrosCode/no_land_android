@@ -2570,6 +2570,7 @@ pub async fn resume_provisioning_existing_instance(
             )
             .await?;
             let moonlight = app.state::<MoonlightManager>();
+            let _relay_owner = moonlight.docker_relay.lock().await;
             if context.is_stream_network_active() {
                 return Err(AppError::InvalidInput(
                     "Stop streaming before preparing a Docker rental".into(),
@@ -2794,8 +2795,8 @@ async fn start_docker_pc(app: &AppHandle, instance_id: u64) -> Result<String, Fr
     let (snapshot, instance) = docker_play::owned_rental(context.inner(), instance_id).await?;
     let _action =
         InstanceLifecycleService::begin_action(context.inner(), instance_id, "Docker Play").await?;
-    stop_active_stream_if_needed(app, moonlight.inner()).await?;
     let mut relay_owner = moonlight.docker_relay.lock().await;
+    stop_active_stream_if_needed(app, moonlight.inner()).await?;
     if let Some(previous) = relay_owner.take() {
         previous.stop().await;
     }
@@ -2855,7 +2856,7 @@ async fn start_docker_pc(app: &AppHandle, instance_id: u64) -> Result<String, Fr
         true,
     )
     .await?;
-    if !matches!(
+    if matches!(
         moonlight
             .runtime
             .get_state()
@@ -2863,8 +2864,12 @@ async fn start_docker_pc(app: &AppHandle, instance_id: u64) -> Result<String, Fr
             .map_err(moonlight_frontend_error)?,
         SessionState::Idle
     ) {
-        *relay_owner = Some(relay);
+        return Err(AppError::Provisioning(
+            "The native Docker stream stopped during startup".into(),
+        )
+        .into());
     }
+    *relay_owner = Some(relay);
     Ok("embedded".to_string())
 }
 
@@ -2874,6 +2879,10 @@ pub(super) async fn start_launch_pc_for_instance(
     context: &AppContext,
     moonlight: &MoonlightManager,
 ) -> Result<String, FrontendError> {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if crate::services::shared_storage::docker_upload::selected(context, instance_id).await {
+        return start_docker_pc(app, instance_id).await;
+    }
     stop_active_stream_if_needed(app, moonlight).await?;
     ensure_network_agent_for_stream(context, instance_id).await;
     context
@@ -4033,6 +4042,12 @@ pub(super) async fn build_remote_exec_for_instance(
     instance_id: u64,
 ) -> Result<RemoteExec, AppError> {
     let state = context.state.read().await.clone();
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if crate::services::shared_storage::docker_upload::selected_in_state(&state, instance_id) {
+        return Err(AppError::InvalidInput(
+            "Use the managed Docker controls for this rental".into(),
+        ));
+    }
     let private_key_path = state.ssh.private_key_path.clone();
     if private_key_path.trim().is_empty() {
         return Err(AppError::InvalidInput(
