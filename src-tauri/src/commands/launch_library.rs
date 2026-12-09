@@ -34,6 +34,14 @@ pub async fn get_instance_launch_library(
     instance_id: u64,
     context: State<'_, AppContext>,
 ) -> Result<LaunchLibraryResponse, FrontendError> {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if crate::services::shared_storage::docker_upload::selected(context.inner(), instance_id).await
+    {
+        let (response, _) =
+            crate::services::launch_library::load_docker_library(context.inner(), instance_id)
+                .await?;
+        return Ok(response);
+    }
     let remote = super::build_remote_exec_for_instance(context.inner(), instance_id).await?;
     let target_user = context.config.audio_target_user.clone();
     let launch_pc_available = launch_pc_available(context.inner(), instance_id).await;
@@ -175,6 +183,10 @@ async fn run_launch(
     if app_id.is_empty() {
         return Err("Choose an application to launch.".to_string());
     }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if crate::services::shared_storage::docker_upload::selected(context, instance_id).await {
+        return run_docker_launch(app, context, instance_id, app_id, job).await;
+    }
     let remote = super::build_remote_exec_for_instance(context, instance_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -205,6 +217,7 @@ async fn run_launch(
             app_id,
             &bundle_id,
             "complete_application",
+            None,
         )
         .await
         .map_err(|error| format!("Could not restore {}: {error}", entry.item.display_name))?;
@@ -217,6 +230,7 @@ async fn run_launch(
                 app_id,
                 overlay_bundle_id,
                 "personal_state",
+                None,
             )
             .await
             .map_err(|error| {
@@ -268,6 +282,88 @@ async fn run_launch(
     launch_remote_software(&remote, &target_user, &entry)
         .await
         .map_err(|error| error.to_string())
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+async fn run_docker_launch(
+    app: &AppHandle,
+    context: &AppContext,
+    instance_id: u64,
+    app_id: &str,
+    job: &mut LaunchSoftwareJob,
+) -> Result<(), String> {
+    use crate::services::{
+        docker_play,
+        instance_lifecycle::InstanceLifecycleService,
+        launch_library::{docker_launch_route, load_docker_library, reattached_docker_entry},
+        runtime_manager,
+        shared_storage::docker_upload,
+    };
+    let (snapshot, instance) = docker_play::owned_rental(context, instance_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let (_, entries) = load_docker_library(context, instance_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut entry = find_entry(entries, app_id)?;
+    if !entry.item.installed {
+        let bundle = entry
+            .item
+            .latest_bundle_id
+            .as_deref()
+            .ok_or("This application does not have a restorable bundle")?;
+        let path = format!("/catalog/{app_id}/{bundle}");
+        let action =
+            InstanceLifecycleService::begin_action(context, instance_id, "Docker restore and Play")
+                .await
+                .map_err(|error| error.to_string())?;
+        docker_play::check_account(context, &snapshot)
+            .await
+            .map_err(|error| error.to_string())?;
+        docker_upload::transfer(context, instance_id, &[path], true)
+            .await
+            .map_err(|error| error.to_string())?;
+        docker_upload::refresh_index(context, instance_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        drop(action);
+        job.restore_performed = true;
+        persist_running_job(job).await;
+        let (_, refreshed) = load_docker_library(context, instance_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        entry = reattached_docker_entry(&refreshed, &entry)
+            .ok_or("The restored application has no verified Docker launch target")?
+            .clone();
+    }
+    let (route, target) = docker_launch_route(&entry)
+        .filter(|_| entry.item.launchable)
+        .ok_or("The application has no verified Docker launch target")?;
+    docker_play::check_account(context, &snapshot)
+        .await
+        .map_err(|error| error.to_string())?;
+    super::start_docker_pc(app, instance_id)
+        .await
+        .map_err(frontend_error_message)?;
+    job.stream_started = true;
+    persist_running_job(job).await;
+    let _action =
+        InstanceLifecycleService::begin_action(context, instance_id, "Docker application launch")
+            .await
+            .map_err(|error| error.to_string())?;
+    docker_play::check_account(context, &snapshot)
+        .await
+        .map_err(|error| error.to_string())?;
+    let connection = docker_play::connection(context, &snapshot, &instance)
+        .map_err(|error| error.to_string())?;
+    runtime_manager::run_docker(
+        &connection,
+        instance_id,
+        &["library-launch", route, &target],
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn find_entry(

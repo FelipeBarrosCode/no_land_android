@@ -32,7 +32,7 @@ function storage(initial = {}) {
 }
 function load(path, window, dependencies = {}) {
   const exports = {};
-  const js = ts.transpileModule(read(path), {
+  const js = ts.transpileModule(read(path).replaceAll('import.meta.env.DEV', 'false'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   vm.runInNewContext(js, { exports, window, require: (id) => {
@@ -280,7 +280,10 @@ mod context {
     use super::*;
     #[derive(Clone)]
     pub struct AppContext { pub(super) state: Arc<Lock<PersistedAppState>>, pub(super) state_store: Arc<Store>, pub(super) feedback: Arc<Feedback> }
-    impl AppContext { ${methods} }
+    impl AppContext {
+        fn invalidate_storage_catalog(&self, _: &PersistedAppState, _: &PersistedAppState) {}
+        ${methods}
+    }
 }
 struct Noop;
 impl Wake for Noop { fn wake(self: Arc<Self>) {} }

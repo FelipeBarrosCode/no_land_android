@@ -11,6 +11,7 @@ const DETAIL_KEYS: &[&str] = &[
     "transfer_plan",
     "catalog",
     "remote_metadata",
+    "restore_startup",
     "remote_index_cache_us",
     "post_commit_cache_us",
     "complete_published_files",
@@ -19,9 +20,25 @@ const DETAIL_KEYS: &[&str] = &[
     "terminal_pack_cache_cleanup",
     "repository_admission",
     "completion",
+    "deletion",
 ];
 
 pub(crate) fn retain(agent: &StateAgent, operation: &mut OperationRecord) -> Result<()> {
+    if matches!(
+        operation.state.as_str(),
+        "COMPLETED" | "FAILED" | "CANCELLED" | "SEALED"
+    ) {
+        if let Some(metrics) = agent.db.get_operation_metrics(operation.operation_id)? {
+            tracing::info!(
+                operation_id = %operation.operation_id,
+                state = %operation.state,
+                total_duration_ms = metrics.total_duration_ms,
+                bytes_uploaded = metrics.bytes_uploaded,
+                bytes_downloaded = metrics.bytes_downloaded,
+                "storage operation analytics"
+            );
+        }
+    }
     let Some(progress) = agent.db.get_operation_progress(operation.operation_id)? else {
         return Ok(());
     };
@@ -55,7 +72,11 @@ pub(crate) fn clear_completed_progress(
     operation: &OperationRecord,
 ) -> Result<()> {
     let admission = &operation.detail_json["repository_admission"];
-    if admission["cleanup_required"] != true {
+    let deletion = operation
+        .detail_json
+        .get("deletion")
+        .filter(|_| operation.kind == "delete");
+    if admission["cleanup_required"] != true && deletion.is_none() {
         return agent
             .db
             .set_operation_progress(operation.operation_id, None);
@@ -66,11 +87,16 @@ pub(crate) fn clear_completed_progress(
         .unwrap_or_else(|| OperationProgress::new(&operation.state, 0));
     progress.phase = operation.state.clone();
     progress.updated_at = chrono::Utc::now();
-    progress.message = Some("Operation completed; repository claim cleanup is required".into());
+    if admission["cleanup_required"] == true {
+        progress.message = Some("Operation completed; repository claim cleanup is required".into());
+    }
     if !progress.detail_json.is_object() {
         progress.detail_json = serde_json::json!({});
     }
     progress.detail_json["repository_admission"] = admission.clone();
+    if let Some(deletion) = deletion {
+        progress.detail_json["deletion"] = deletion.clone();
+    }
     agent
         .db
         .set_operation_progress(operation.operation_id, Some(&progress))
@@ -176,8 +202,8 @@ pub(crate) fn complete_after_repository_release(agent: &StateAgent, id: uuid::Uu
     }
     agent.db.set_operation_progress(id, Some(&progress))?;
     // Archive the final report without copying an older completion marker back.
-    retain(agent, &mut operation)?;
     operation.state = terminal.into();
+    retain(agent, &mut operation)?;
     operation.last_error = None;
     operation.updated_at = chrono::Utc::now();
     if operation.kind != "restore" {

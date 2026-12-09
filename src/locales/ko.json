@@ -1427,5 +1427,8 @@
   "feedback.metrics.sessionCount": " · {count} sessions",
   "feedback.metrics.eligibleCount": " · {count} eligible No Land sessions",
   "feedback.sort.vastDescending": "Vast reliability: high to low",
-  "feedback.sort.vastAscending": "Vast reliability: low to high"
+  "feedback.sort.vastAscending": "Vast reliability: low to high",
+  "generated.2ec3eb563477a32a": "클라우드 저장소",
+  "generated.fb3a504381de3b14": "공유 저장소 Overview",
+  "generated.9e83165e2700b8bc": "공유 저장 방법"
 }

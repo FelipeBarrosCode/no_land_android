@@ -5,6 +5,12 @@ use tokio::sync::Mutex;
 pub mod classifier;
 pub mod config;
 pub mod control;
+#[cfg(feature = "docker-relay")]
+pub mod docker_relay;
+#[cfg(feature = "docker-relay")]
+pub mod docker_relay_client;
+#[cfg(feature = "docker-relay")]
+pub mod docker_turn;
 pub mod link_profile;
 pub mod probe;
 pub mod remote_control;

@@ -188,6 +188,7 @@ fn scope_binding(
         "instanceId": instance_id,
         "machineId": server.and_then(|server| server.machine_id.as_deref())
             .or_else(|| current.and_then(|instance| instance.machine_id.as_deref())),
+        "backend": server.and_then(|server| server.execution_backend),
         "provider": context.config.vast_base_url,
         "targetUser": context.config.audio_target_user,
     }));
@@ -195,6 +196,8 @@ fn scope_binding(
 }
 
 struct FrozenBrowse {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    docker: bool,
     target: BrowseTarget,
     instance_id: u64,
     api_key: String,
@@ -219,6 +222,8 @@ impl FrozenBrowse {
             (None, None)
         };
         Ok(Self {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            docker: super::docker_upload::selected_in_state(state, instance_id),
             target,
             instance_id,
             api_key: state.credentials.vast_api_key.clone(),
@@ -352,6 +357,11 @@ pub async fn prepare_helper(context: &AppContext, instance_id: u64) -> AppResult
             FrozenBrowse::capture(&state, instance_id, BrowseTarget::RemotePc)?,
         )
     };
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if frozen.docker {
+        super::docker_upload::Agent::connect(context, instance_id).await?;
+        return Ok(());
+    }
     let remote = resolve_frozen_remote(context, &frozen).await?;
     let configuration = context.state.read().await;
     let (current, _) = scope_binding(
@@ -379,6 +389,25 @@ async fn load_frozen(
     frozen: &FrozenBrowse,
     request_id: &str,
 ) -> AppResult<Vec<SharedStorageObjectEntry>> {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if frozen.docker {
+        let agent = super::docker_upload::Agent::connect(context, frozen.instance_id).await?;
+        if !agent.bound_to(&frozen.api_key, &frozen.ssh.private_key_path) {
+            return Err(AppError::Cancelled);
+        }
+        return match (&frozen.active, &frozen.master) {
+            (Some(profile), Some(master)) => {
+                let key = BrowseKeyHex(hex::encode(master.0.as_slice()).into_bytes());
+                agent
+                    .browse(Some((
+                        profile.clone(),
+                        std::str::from_utf8(&key.0).expect("hex key"),
+                    )))
+                    .await
+            }
+            _ => agent.browse(None).await,
+        };
+    }
     // Existing shared core handles authenticated catalog generations, deletion
     // receipts and immutable metadata. No provider-specific API or new transport.
     if frozen.target == BrowseTarget::Cloud && local_rclone_available() {
@@ -397,13 +426,14 @@ async fn load_frozen(
     let started = Instant::now();
     let result = match frozen.target {
         BrowseTarget::Cloud => {
-            let active = frozen.active.as_ref().expect("cloud profile");
+            let mut active = frozen.active.as_ref().expect("cloud profile").clone();
+            super::faststore::authorize(&mut active, true).await?;
             let key_hex = BrowseKeyHex(
                 hex::encode(frozen.master.as_ref().expect("cloud key").0.as_slice()).into_bytes(),
             );
             let catalog = SharedStorageManager::browse_agent_catalog(
                 &remote,
-                active,
+                &active,
                 std::str::from_utf8(&key_hex.0).expect("hex encoding"),
             )
             .await;
@@ -531,7 +561,8 @@ async fn load_local_metadata(
 ) -> AppResult<Vec<SharedStorageObjectEntry>> {
     use noland_storage::SharedStorageProvider;
     let started = Instant::now();
-    let active = frozen.active.as_ref().expect("cloud profile");
+    let mut active = frozen.active.as_ref().expect("cloud profile").clone();
+    super::faststore::authorize(&mut active, true).await?;
     let master = frozen.master.as_ref().expect("cloud key");
     let session = mint_ephemeral_session(
         &active.profile.provider,
@@ -639,12 +670,18 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_helper_preparation_needs_connection_inputs_but_not_repository_secrets() {
+        use crate::models::app_state::ProvisionedServerState;
+
+        let instance_id = 9_999_981;
         let mut state = PersistedAppState::default();
         state.credentials.vast_api_key = "fixture-account".into();
+        state
+            .provisioned_servers
+            .push(ProvisionedServerState::new(instance_id));
         // No SSH identity: reject locally without a provider request, tool
         // installation, a state-file read or creating a repository key.
         let context = context(state);
-        let error = prepare_helper(&context, 9_999_981).await.unwrap_err();
+        let error = prepare_helper(&context, instance_id).await.unwrap_err();
         assert!(error.to_string().contains("SSH identity is unavailable"));
         assert!(context
             .state
@@ -690,6 +727,7 @@ mod tests {
             bucket: None,
             prefix: None,
             active: true,
+            destination_ready: true,
         });
         state.shared_storage_credentials.repository_key_hex = hex::encode([7; 32]);
         state.shared_storage_credentials.profiles.insert(

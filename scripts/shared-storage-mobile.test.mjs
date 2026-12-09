@@ -83,7 +83,7 @@ test("selected restore keeps literal application paths and explicit instance ide
   assert.equal(await backend.syncInstanceFromSharedStorageSelected(23, selectedPaths), "queued");
   assert.deepEqual(calls, [[
     "sync_instance_from_shared_storage_selected",
-    { instanceId: 23, payload: { selectedPaths } },
+    { instanceId: 23, payload: { selectedPaths, persistAnalytics: false } },
   ]]);
 });
 
@@ -91,7 +91,7 @@ test("selected backup leaves automatic scheduling to the agent", async () => {
   const selectedPaths = ["/apps/steam:123"];
   await backend.saveInstanceToSharedStorageSelected(31, selectedPaths);
   assert.deepEqual(calls, [
-    ["save_instance_to_shared_storage_selected", { instanceId: 31, payload: { selectedPaths } }],
+    ["save_instance_to_shared_storage_selected", { instanceId: 31, payload: { selectedPaths, persistAnalytics: false } }],
   ]);
 });
 

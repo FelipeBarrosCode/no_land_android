@@ -659,6 +659,9 @@ pub struct ServerPreferencesUpdate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RentedInstanceSummary {
+    pub execution_backend:
+        Option<noland_network_contracts::runtime_qualification::ExecutionBackend>,
+    pub docker_test_enabled: bool,
     #[serde(default)]
     pub performance_overlay_enabled: bool,
     pub instance_id: u64,
@@ -722,6 +725,9 @@ pub struct RemoteDisplayState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvisionedServerState {
+    #[serde(default)]
+    pub execution_backend:
+        Option<noland_network_contracts::runtime_qualification::ExecutionBackend>,
     pub instance_id: u64,
     #[serde(default)]
     pub provider_instance_id: Option<String>,
@@ -812,6 +818,7 @@ pub struct ProvisionedServerSteps {
 impl ProvisionedServerState {
     pub fn new(instance_id: u64) -> Self {
         Self {
+            execution_backend: None,
             instance_id,
             provider_instance_id: Some(instance_id.to_string()),
             provider_offer_id: None,
@@ -1079,15 +1086,19 @@ pub enum SharedStorageBrowseFreshness {
 #[serde(rename_all = "camelCase")]
 pub struct SharedStorageSyncSelectionRequest {
     pub selected_paths: Vec<String>,
+    #[serde(default)]
+    pub persist_analytics: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedStorageBackupSelectionRequest {
     pub selected_paths: Vec<String>,
+    #[serde(default)]
+    pub persist_analytics: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedStorageCredentialState {
     #[serde(default)]
@@ -1101,7 +1112,7 @@ pub struct SharedStorageCredentialState {
     pub repository_key_hex: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedStorageProfileSecret {
     pub credentials: crate::models::application_bundle::StorageCredential,
@@ -1110,7 +1121,7 @@ pub struct SharedStorageProfileSecret {
     pub repository_key_hex: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedStorageOAuthSessionSecret {
     pub credentials: crate::models::application_bundle::StorageCredential,

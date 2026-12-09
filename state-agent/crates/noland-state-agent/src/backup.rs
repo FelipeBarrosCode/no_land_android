@@ -816,6 +816,23 @@ pub async fn run_backup(
     let id = operation_id.unwrap_or_else(Uuid::new_v4);
     let before = provider.operation_metrics();
     let metadata_before = provider.metadata_read_metrics();
+    let scoped_snapshot =
+        if agent.config.docker_session.is_some() || crate::hosted::is_hosted(app_id) {
+            Some(
+                crate::docker_upload::prepare_upload(
+                    agent,
+                    app_id,
+                    mode,
+                    performance,
+                    provider,
+                    master,
+                    id,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
     let mut network = agent
         .db
         .get_operation(id)?
@@ -824,6 +841,12 @@ pub async fn run_backup(
         .unwrap_or_default();
     let repository_guard = crate::repository::acquire(agent, provider, master, id).await?;
     let result = async {
+        if let Some(snapshot) = scoped_snapshot {
+            return crate::docker_upload::run_backup(
+                agent, app_id, mode, provider, master, snapshot,
+            )
+            .await;
+        }
         let retired = noland_storage::retired_pack_ids(provider, master).await?;
         if let Some(binding) = repository_cache_binding(provider.storage_identity(), master) {
             agent.db.invalidate_remote_pack_paths(
@@ -880,6 +903,19 @@ pub async fn run_backup(
     result
 }
 
+pub(crate) fn docker_capture_workers(
+    agent: &StateAgent,
+    mode: BackupPerformanceMode,
+) -> Result<usize> {
+    let budget = preparation::Budget::detect(agent, mode)?;
+    let max = if agent.has_latency_sensitive_sessions()? {
+        2
+    } else {
+        8
+    };
+    Ok(budget.hashing.clamp(1, max))
+}
+
 async fn run_backup_inner(
     agent: &StateAgent,
     app_id: &AppId,
@@ -902,7 +938,7 @@ async fn run_backup_inner(
             created_at: Utc::now(),
             updated_at: Utc::now(),
             last_error: None,
-            detail_json: serde_json::json!({}),
+            detail_json: serde_json::json!({"persist_analytics": false}),
         });
     if !op.detail_json.is_object() {
         op.detail_json = serde_json::json!({});
@@ -1036,10 +1072,10 @@ async fn run_backup_inner(
         None
     };
     let install_roots = if mode == BackupMode::CompleteApplication {
-        strict_steam_scope
-            .as_ref()
-            .map(|scope| scope.install_roots().to_vec())
-            .unwrap_or(known_install_roots(agent, app_id)?)
+        match strict_steam_scope.as_ref() {
+            Some(scope) => scope.install_roots().to_vec(),
+            None => known_install_roots(agent, app_id)?,
+        }
     } else {
         Vec::new()
     };
@@ -1235,17 +1271,26 @@ async fn run_backup_inner(
         }
     }
 
-    let mut indexed_states = agent
-        .db
-        .list_file_states(app_id, None)?
-        .into_iter()
-        .map(|state| {
-            (
-                (state.logical_root.clone(), state.relative_path.clone()),
-                state,
-            )
-        })
-        .collect::<HashMap<_, _>>();
+    // A cold backup, forced capture, or discontinuous observation cannot reuse
+    // local identities. Avoid reading and materializing the whole file index.
+    let can_reuse_identity = performance != BackupPerformanceMode::Full
+        && !requires_reconciliation
+        && !inherited_files.is_empty();
+    let mut indexed_states = if can_reuse_identity {
+        agent
+            .db
+            .list_file_states(app_id, None)?
+            .into_iter()
+            .map(|state| {
+                (
+                    (state.logical_root.clone(), state.relative_path.clone()),
+                    state,
+                )
+            })
+            .collect::<HashMap<_, _>>()
+    } else {
+        HashMap::new()
+    };
     let mut include_paths = Vec::new();
     let mut captured_links = Vec::new();
     let mut excluded_host_device_links = 0u64;
@@ -1413,8 +1458,7 @@ async fn run_backup_inner(
             logical.logical_root.as_token(),
             logical.relative_path.clone(),
         ));
-        if performance != BackupPerformanceMode::Full
-            && !requires_reconciliation
+        if can_reuse_identity
             && !dirty_path_ids.contains(&record.path_id)
             && !mutated_paths.contains(canonical.as_str())
             && indexed.as_ref().is_some_and(|state| {
@@ -1561,6 +1605,7 @@ async fn run_backup_inner(
                         &parent_manifest,
                         op_id,
                         &crate::repository::owner(agent, master)?,
+                        noland_storage::BackupRetention::ReplaceAncestors,
                     )
                     .await?;
                     report.finish();
@@ -2236,6 +2281,7 @@ async fn finish_prepared_backup(
             &manifest,
             op_id,
             &crate::repository::owner(agent, master)?,
+            noland_storage::BackupRetention::ReplaceAncestors,
         )
         .await;
         crate::cloud_catalog::invalidate(agent, provider.storage_identity(), master);
@@ -2510,7 +2556,7 @@ pub(crate) async fn read_restore_metadata(
             }),
         ));
     }
-    let manifest = read_committed_manifest(provider, master, app_id, bundle_id).await?;
+    let manifest = read_committed_manifest(provider, master, app_id, bundle_id);
     let index = noland_storage::read_pack_index_for_operation(
         provider,
         master,
@@ -2518,8 +2564,17 @@ pub(crate) async fn read_restore_metadata(
         bundle_id,
         Some(&agent.db),
         Some(operation_id),
-    )
-    .await?;
+    );
+    // The restore holds repository admission. These reads are independent,
+    // but the manifest's authentication and visibility checks must succeed
+    // before using or caching the index. Finish both futures so a manifest
+    // error cannot leave an active index journal entry behind.
+    let (manifest, index) = if provider.transfer_tuning().max_parallel_downloads > 1 {
+        let (manifest, index) = tokio::join!(manifest, index);
+        (manifest?, index?)
+    } else {
+        (manifest.await?, index.await?)
+    };
     let fetch_ms = elapsed_ms(remote_started);
     let cache_started = Instant::now();
     if let Err(error) = cache_parent(agent, &manifest, &index, binding.as_deref(), master) {
@@ -2537,19 +2592,13 @@ pub(crate) async fn read_restore_metadata(
     ))
 }
 
-/// Seed a completely restored revision only after its filesystem commit. The
-/// restore caller owns selection completeness and restored file-state trust.
-/// The sole caller also ingests the authenticated pack index before restoring
-/// (including partial restores); recording a parent must not ingest it again.
+/// Record a completely restored revision only after its filesystem commit.
+/// Metadata fetching already caches the authenticated manifest and index;
+/// the next backup seeds its own chunk cache when it loads this parent.
 pub(crate) fn remember_restored_parent(
     agent: &StateAgent,
-    identity: Option<ProviderRootIdentity>,
-    master: &MasterKey,
     manifest: &BundleManifest,
-    index: &[PackIndexEntry],
 ) -> Result<()> {
-    let binding = repository_cache_binding(identity, master);
-    cache_parent(agent, manifest, index, binding.as_deref(), master)?;
     let hash = noland_storage::compact_json_hash(manifest)?;
     agent.db.record_commit(
         manifest.commit_id,
@@ -3210,6 +3259,8 @@ async fn run_backup_all(
                     last_error: None,
                     detail_json: serde_json::json!({
                         "parent_operation_id": parent_id,
+                        "persist_analytics": agent.db.get_operation(parent_id)?
+                            .is_some_and(|parent| parent.detail_json["persist_analytics"] == true),
                         "regenerable_caches": cache_policy.as_str(),
                     }),
                 })?;
@@ -3660,6 +3711,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(repeated.bundle_id, excluded.bundle_id);
+        // Fresh all-app planning also discovers the host's desktop entries.
+        // Select this fixture explicitly instead of depending on an empty host.
+        // No files changed: requesting reconciliation would invalidate trusted
+        // identities and correctly force a new capture instead of parent reuse.
+        agent.db.mark_dirty(&app, None, false).unwrap();
         let parent_operation = policy_operation(&agent, None, "exclude");
         let all = run_backup_all(
             &agent,
@@ -3867,14 +3923,14 @@ mod tests {
                 |_| true,
             )
             .unwrap();
-        remember_restored_parent(
-            &destination,
-            storage.storage_identity(),
-            &master,
-            &manifest,
-            &index,
-        )
-        .unwrap();
+        let binding = repository_cache_binding(storage.storage_identity(), &master).unwrap();
+        cache_parent(&destination, &manifest, &index, Some(&binding), &master).unwrap();
+        remember_restored_parent(&destination, &manifest).unwrap();
+        assert!(destination
+            .db
+            .list_remote_content_entries(&binding, ContentObjectKind::Chunk)
+            .unwrap()
+            .is_empty());
         assert_eq!(
             destination.db.latest_commit(&app).unwrap().unwrap().1,
             manifest.bundle_id

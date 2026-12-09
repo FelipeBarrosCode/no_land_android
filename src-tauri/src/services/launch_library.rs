@@ -100,6 +100,136 @@ pub(crate) async fn load_launch_library(
     Ok((response, entries))
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) async fn load_docker_library(
+    context: &AppContext,
+    rental: u64,
+) -> AppResult<(LaunchLibraryResponse, Vec<LaunchLibraryEntry>)> {
+    use super::{docker_play, runtime_manager, shared_storage::docker_upload};
+    let (snapshot, instance) = docker_play::owned_rental(context, rental).await?;
+    let connection = docker_play::connection(context, &snapshot, &instance)?;
+    let (mut local, catalog) = docker_upload::library_records(context, rental).await?;
+    if let Ok(status) =
+        runtime_manager::run_docker(&connection, rental, &["status", "--json"]).await
+    {
+        if let Ok(apps) =
+            serde_json::from_value::<Vec<runtime_manager::RuntimeApp>>(status["apps"].clone())
+        {
+            local.extend(
+                apps.into_iter()
+                    .filter(|app| app.profile == noland_runtime_contracts::PROFILE)
+                    .map(|app| AgentAppRecord {
+                        app_id: format!("runtime:{}", app.id),
+                        display_name: app.name,
+                        canonical_executable: Some(app.file),
+                        desktop_entry_id: None,
+                        steam_app_id: None,
+                        launcher: Some("noland-runtime".into()),
+                        aliases: vec![],
+                        icon_path: None,
+                    }),
+            );
+        }
+    }
+    let mut entries = merge_launch_library(local, catalog);
+    let routes: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            entry
+                .item
+                .installed
+                .then(|| docker_launch_route(entry))
+                .flatten()
+                .map(|route| (index, route))
+        })
+        .collect();
+    if !routes.is_empty() {
+        let encoded =
+            serde_json::to_string(&routes.iter().map(|(_, route)| route).collect::<Vec<_>>())?;
+        docker_play::check_account(context, &snapshot).await?;
+        let verified =
+            runtime_manager::run_docker(&connection, rental, &["library-check", &encoded])
+                .await
+                .unwrap_or_default();
+        for entry in entries.iter_mut().filter(|entry| entry.item.installed) {
+            entry.item.launchable = false;
+        }
+        for (position, (index, _)) in routes.into_iter().enumerate() {
+            entries[index].item.launchable = verified[position] == "verified";
+        }
+    } else {
+        for entry in entries.iter_mut().filter(|entry| entry.item.installed) {
+            entry.item.launchable = false;
+        }
+    }
+    docker_play::check_account(context, &snapshot).await?;
+    let response = LaunchLibraryResponse {
+        instance_id: rental,
+        launch_pc_available: true,
+        items: entries.iter().map(|entry| entry.item.clone()).collect(),
+    };
+    Ok((response, entries))
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn docker_launch_route(entry: &LaunchLibraryEntry) -> Option<(&'static str, String)> {
+    match launch_plan(entry) {
+        Some(LaunchPlan::Runtime(id)) => {
+            Some(("runtime", uuid::Uuid::parse_str(&id).ok()?.to_string()))
+        }
+        Some(LaunchPlan::Steam(id)) => Some(("steam", id.to_string())),
+        Some(LaunchPlan::Desktop(entry)) => Some(("desktop", entry)),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn reattached_docker_entry<'a>(
+    entries: &'a [LaunchLibraryEntry],
+    restored: &LaunchLibraryEntry,
+) -> Option<&'a LaunchLibraryEntry> {
+    if let Some(entry) = entries.iter().find(|entry| {
+        entry.item.app_id == restored.item.app_id && entry.item.installed && entry.item.launchable
+    }) {
+        return Some(entry);
+    }
+    let name = restored.item.display_name.as_str();
+    if matches!(name, "" | "." | "..")
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let archive = blake3::hash(restored.item.app_id.as_bytes()).to_hex();
+    let parent = std::path::Path::new("/opt/noland/runtime/session/Games")
+        .join(&restored.item.display_name)
+        .join("runtime-import")
+        .join(archive.as_str())
+        .join("noland-runtime/workspaces");
+    let mut matching = entries.iter().filter(|entry| {
+        entry.item.installed
+            && entry.item.launchable
+            && entry.item.app_id.starts_with("runtime:")
+            && entry.canonical_executable.as_deref().is_some_and(|path| {
+                let relative = std::path::Path::new(path)
+                    .strip_prefix(&parent)
+                    .ok()
+                    .and_then(std::path::Path::to_str);
+                relative
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(id, tail)| {
+                        uuid::Uuid::parse_str(id).is_ok()
+                            && tail.strip_prefix("view/").is_some_and(|path| {
+                                noland_runtime_contracts::storage::validate_relative(path).is_ok()
+                            })
+                    })
+            })
+    });
+    let entry = matching.next()?;
+    matching.next().is_none().then_some(entry)
+}
+
 pub(crate) async fn launch_remote_software(
     remote: &RemoteExec,
     target_user: &str,

@@ -29,6 +29,8 @@ pub use russh::ChannelMsg as Message;
 pub enum Error {
     #[error("SSH operation timed out")]
     Timeout,
+    #[error("SSH command output exceeded its limit")]
+    OutputLimit,
     #[error("SSH authentication was rejected")]
     Authentication,
     #[error("SSH failure: {0}")]
@@ -70,6 +72,7 @@ pub struct PinnedHost {
     host: String,
     port: u16,
     path: PathBuf,
+    enroll: bool,
 }
 
 impl client::Handler for PinnedHost {
@@ -86,6 +89,7 @@ impl client::Handler for PinnedHost {
             .map_err(|_| russh::Error::Inconsistent)?;
         match known_hosts::check_known_hosts_path(&self.host, self.port, &key, &self.path) {
             Ok(true) => Ok(true),
+            Ok(false) if !self.enroll => Ok(false),
             Ok(false) => {
                 known_hosts::learn_known_hosts_path(&self.host, self.port, &key, &self.path)?;
                 #[cfg(unix)]
@@ -102,6 +106,10 @@ impl client::Handler for PinnedHost {
 
 impl Connection {
     pub async fn connect(&self) -> Result<Session, Error> {
+        self.connect_with_host_policy(true).await
+    }
+
+    async fn connect_with_host_policy(&self, enroll: bool) -> Result<Session, Error> {
         tokio::time::timeout(Duration::from_secs(10), async {
             let config = Arc::new(client::Config {
                 inactivity_timeout: None,
@@ -120,6 +128,7 @@ impl Connection {
                     host: self.host.clone(),
                     port: self.port,
                     path: self.known_hosts.clone(),
+                    enroll,
                 },
             )
             .await?;
@@ -139,6 +148,24 @@ impl Connection {
         .map_err(|_| Error::Timeout)?
     }
 
+    /// Open an exec channel without a terminal or implicit EOF. The caller
+    /// holds both handles until the remote supervisor should exit.
+    pub async fn open_pinned_exec(
+        &self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<(Session, SessionChannel), Error> {
+        tokio::time::timeout(timeout, async {
+            let session = self.connect_with_host_policy(false).await?;
+            let mut channel = session.channel_open_session().await?;
+            channel.exec(true, command).await?;
+            expect_success(&mut channel, "command execution").await?;
+            Ok((session, channel))
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
     /// Apply one deadline to connect, authenticate, stdin, and command completion.
     /// Never replay a command after dispatch: a dropped reply may follow a committed mutation.
     pub async fn exec(
@@ -147,9 +174,50 @@ impl Connection {
         stdin: Option<Vec<u8>>,
         limit: Option<Duration>,
     ) -> Result<ExecOutput, Error> {
+        self.exec_with_host_policy(command, stdin, limit, true, None)
+            .await
+    }
+
+    pub async fn exec_pinned(
+        &self,
+        command: &str,
+        stdin: Option<Vec<u8>>,
+        limit: Duration,
+        stdout_limit: usize,
+    ) -> Result<ExecOutput, Error> {
+        self.exec_with_host_policy(command, stdin, Some(limit), false, Some(stdout_limit))
+            .await
+    }
+
+    pub async fn exec_bounded(
+        &self,
+        command: &str,
+        stdin: Vec<u8>,
+        timeout: Duration,
+        stdout_limit: usize,
+    ) -> Result<ExecOutput, Error> {
+        self.exec_with_host_policy(
+            command,
+            Some(stdin),
+            Some(timeout),
+            true,
+            Some(stdout_limit),
+        )
+        .await
+    }
+
+    async fn exec_with_host_policy(
+        &self,
+        command: &str,
+        stdin: Option<Vec<u8>>,
+        limit: Option<Duration>,
+        enroll: bool,
+        stdout_limit: Option<usize>,
+    ) -> Result<ExecOutput, Error> {
         let started = Instant::now();
+        let stdin = stdin.map(Zeroizing::new);
         let operation = async {
-            let session = self.connect().await?;
+            let session = self.connect_with_host_policy(enroll).await?;
             let result = async {
                 let mut channel = session.channel_open_session().await?;
                 channel.exec(true, command).await?;
@@ -159,7 +227,6 @@ impl Connection {
                 // window before consuming all stdin (clipboard and storage payloads).
                 let write_input = async {
                     if let Some(bytes) = stdin {
-                        let bytes = Zeroizing::new(bytes);
                         writer.data(&bytes[..]).await?;
                     }
                     writer.eof().await?;
@@ -171,9 +238,22 @@ impl Connection {
                     let mut status = -1;
                     while let Some(message) = reader.wait().await {
                         match message {
-                            ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                            ChannelMsg::Data { data } => {
+                                if stdout_limit.is_some_and(|limit| {
+                                    data.len() > limit.saturating_sub(stdout.len())
+                                }) {
+                                    return Err(Error::OutputLimit);
+                                }
+                                stdout.extend_from_slice(&data);
+                            }
                             ChannelMsg::ExtendedData { data, .. } => {
-                                stderr.extend_from_slice(&data)
+                                const STDERR_LIMIT: usize = 16 * 1024;
+                                if stdout_limit.is_some()
+                                    && data.len() > STDERR_LIMIT.saturating_sub(stderr.len())
+                                {
+                                    return Err(Error::OutputLimit);
+                                }
+                                stderr.extend_from_slice(&data);
                             }
                             ChannelMsg::ExitStatus { exit_status } => status = exit_status as i32,
                             ChannelMsg::ExitSignal { .. } => status = 255,

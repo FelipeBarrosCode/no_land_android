@@ -1,8 +1,14 @@
 pub mod agent_handoff;
 pub mod agent_runtime;
+pub mod analytics;
 pub mod browse;
 mod browse_cache;
+pub(crate) mod bucket_access;
 mod deletion;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) mod docker_upload;
+pub(crate) mod drive_destination;
+pub(crate) mod faststore;
 mod operation_monitor;
 mod operation_submission;
 

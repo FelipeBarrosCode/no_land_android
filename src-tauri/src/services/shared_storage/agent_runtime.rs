@@ -16,7 +16,7 @@ use crate::errors::{AppError, AppResult};
 use crate::services::remote_exec::RemoteExec;
 
 const AGENT_SOCKET: &str = "/run/noland/state-agent.sock";
-const REQUIRED_AGENT_API_VERSION: u64 = 22;
+const REQUIRED_AGENT_API_VERSION: u64 = 23;
 
 type AgentEndpoint = (String, u16);
 type AgentAccessRegistry = Mutex<std::collections::HashMap<AgentEndpoint, Weak<RwLock<()>>>>;
@@ -63,7 +63,9 @@ pub async fn ensure_state_agent(remote: &RemoteExec, target_user: &str) -> AppRe
 }
 
 async fn ensure_state_agent_exclusive(remote: &RemoteExec, target_user: &str) -> AppResult<()> {
-    let health = call_agent_raw_unlocked(remote, "GetHealth", serde_json::json!({})).await.ok();
+    let health = call_agent_raw_unlocked(remote, "GetHealth", serde_json::json!({}))
+        .await
+        .ok();
     let active = deployment_has_active_work(remote, health.as_ref()).await?;
     let compatible = health.as_ref().and_then(|health| {
         health
@@ -116,7 +118,8 @@ async fn ensure_state_agent_exclusive(remote: &RemoteExec, target_user: &str) ->
     let sudo = remote.sudo_prefix();
     let source_fingerprint = state_agent_source_fingerprint(&local_src)?;
     let worker = format!(
-        "flock -w 1200 /run/lock/noland-state-agent-bootstrap.lock bash {script} {src} /usr/local/bin/noland-state-agent {user}; code=$?; if [ \"$code\" = 0 ]; then printf %s {fingerprint} > {src}/.noland-source-fingerprint || code=$?; fi; printf '%s\\n' \"$code\" > {status}",
+        "NOLAND_REQUIRE_PREBUILT={require_prebuilt} flock -w 1200 /run/lock/noland-state-agent-bootstrap.lock bash {script} {src} /usr/local/bin/noland-state-agent {user}; code=$?; if [ \"$code\" = 0 ]; then printf %s {fingerprint} > {src}/.noland-source-fingerprint || code=$?; fi; printf '%s\\n' \"$code\" > {status}",
+        require_prebuilt = u8::from(!cfg!(debug_assertions)),
         script = shell_escape(&remote_script),
         src = shell_escape(&remote_src),
         user = shell_escape(target_user),
@@ -629,8 +632,9 @@ pub(crate) async fn call_agent_browse(
 async fn browse_helper_available(remote: &RemoteExec) -> AppResult<bool> {
     let script =
         "import json,shutil; print(json.dumps({'available':shutil.which('rclone') is not None}))";
-    let output = run_rpc_transport(
-        rpc_ssh_command(remote, &format!("python3 -c {}", shell_escape(script)))?,
+    let output = rpc_transport(
+        remote,
+        &format!("python3 -c {}", shell_escape(script)),
         RpcInput(Vec::new()),
         Duration::from_secs(15),
     )
@@ -674,6 +678,7 @@ async fn call_agent_raw_unlocked(
     method: &str,
     params: serde_json::Value,
 ) -> AppResult<serde_json::Value> {
+    let params = super::analytics::bind(method, params);
     let request_id = uuid::Uuid::new_v4();
     let request = serde_json::json!({
         "id": request_id.to_string(),
@@ -693,12 +698,7 @@ async fn call_agent_raw_unlocked(
         timeout = socket_timeout.as_secs(),
         sock = AGENT_SOCKET,
     );
-    let output = run_rpc_transport(
-        rpc_ssh_command(remote, &cmd)?,
-        request_bytes,
-        transport_timeout,
-    )
-    .await?;
+    let output = rpc_transport(remote, &cmd, request_bytes, transport_timeout).await?;
     parse_rpc_response(&output, &request_id.to_string(), method)
 }
 
@@ -723,9 +723,43 @@ fn rpc_deadlines(method: &str) -> (Duration, Duration) {
     )
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+async fn rpc_transport(
+    remote: &RemoteExec,
+    command: &str,
+    mut input: RpcInput,
+    timeout: Duration,
+) -> AppResult<Vec<u8>> {
+    let output = remote
+        .ssh_bounded(
+            command,
+            std::mem::take(&mut input.0),
+            timeout,
+            MAX_RPC_BYTES,
+        )
+        .await?;
+    if output.status_code != 0 {
+        return Err(AppError::Command(
+            "state-agent RPC SSH transport failed".into(),
+        ));
+    }
+    Ok(output.stdout.into_bytes())
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn rpc_transport(
+    remote: &RemoteExec,
+    command: &str,
+    input: RpcInput,
+    timeout: Duration,
+) -> AppResult<Vec<u8>> {
+    run_rpc_transport(rpc_ssh_command(remote, command)?, input, timeout).await
+}
+
 // Keep the child owned by this future, including while writing stdin. Dropping
 // a poll/admission future kills its SSH process rather than detaching a blocking
 // task. Request bodies and transport output are never logged or put in argv.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn rpc_ssh_command(remote: &RemoteExec, command: &str) -> AppResult<tokio::process::Command> {
     use crate::services::os_detection::OsDetection;
     use crate::utils::{
@@ -787,6 +821,7 @@ impl Drop for RpcInput {
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn read_rpc_output(
     reader: impl tokio::io::AsyncRead + Unpin,
     limit: usize,
@@ -805,6 +840,7 @@ async fn read_rpc_output(
     Ok(bytes)
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn run_rpc_transport(
     mut command: tokio::process::Command,
     input: RpcInput,
@@ -913,7 +949,7 @@ mod tests {
             ssh_port: 2222,
             ssh_user: "fixture".into(),
             private_key_path: "/fixture/not-read".into(),
-            ssh_password: None,
+            ssh_password: String::new(),
         }
     }
 
@@ -923,9 +959,15 @@ mod tests {
             "agent_api_version": super::REQUIRED_AGENT_API_VERSION,
             "source_fingerprint": "older-generation",
             "active_operations": 1,
-        })).is_ok());
-        for health in [serde_json::json!({}), serde_json::json!({"agent_api_version": 1})] {
-            let error = super::require_browse_protocol(&health).unwrap_err().to_string();
+        }))
+        .is_ok());
+        for health in [
+            serde_json::json!({}),
+            serde_json::json!({"agent_api_version": 1}),
+        ] {
+            let error = super::require_browse_protocol(&health)
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("Explicitly update"));
             assert!(error.contains("will not deploy or restart"));
         }
@@ -937,15 +979,24 @@ mod tests {
     #[tokio::test]
     async fn mobile_browse_rejects_mutations_and_busy_updates_without_connecting() {
         let remote = browse_remote_fixture();
-        for method in ["StartBackup", "StartDeletion", "RetryOperation", "RefreshIndex"] {
+        for method in [
+            "StartBackup",
+            "StartDeletion",
+            "RetryOperation",
+            "RefreshIndex",
+        ] {
             let error = super::call_agent_browse(&remote, method, serde_json::json!({}))
-                .await.unwrap_err().to_string();
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("Only read-only"));
         }
         let access = super::agent_access(&remote);
         let _updating = access.write().await;
         let error = super::call_agent_browse(&remote, "ListApps", serde_json::json!({}))
-            .await.unwrap_err().to_string();
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("update is in progress"));
     }
 
@@ -1010,7 +1061,7 @@ mod tests {
             .is_err());
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
     #[tokio::test]
     async fn stdin_transport_owns_and_times_out_its_child() {
         use std::time::Duration;

@@ -9,7 +9,9 @@ use crate::models::application_bundle::{
     SharedStorageTestResult, StorageProvider,
 };
 use crate::services::app_context::AppContext;
+use crate::services::quicksave_account::{self, AccountView};
 use crate::services::remote_exec::RemoteExec;
+use crate::services::shared_storage::bucket_access;
 use crate::services::shared_storage::object_storage::StorageCredential;
 use crate::services::shared_storage::provider_profiles::{
     shared_profile_manager, SharedStorageProfileManager,
@@ -22,6 +24,30 @@ fn get_profile_manager() -> std::sync::Arc<SharedStorageProfileManager> {
 }
 
 // ─── Commands ──────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn quicksave_staging_connect(
+    app: tauri::AppHandle,
+) -> Result<AccountView, FrontendError> {
+    Ok(quicksave_account::connect(&app).await?)
+}
+
+#[tauri::command]
+pub async fn quicksave_staging_status() -> Result<Option<AccountView>, FrontendError> {
+    Ok(quicksave_account::status().await?)
+}
+
+#[tauri::command]
+pub async fn quicksave_staging_disconnect() -> Result<(), FrontendError> {
+    Ok(quicksave_account::disconnect().await?)
+}
+
+#[tauri::command]
+pub async fn connect_faststore_repository(
+    context: State<'_, AppContext>,
+) -> Result<ProfileReference, FrontendError> {
+    Ok(crate::services::shared_storage::faststore::connect(context.inner()).await?)
+}
 
 #[tauri::command]
 pub async fn list_storage_providers() -> Result<Vec<ProviderDefinition>, FrontendError> {
@@ -42,6 +68,7 @@ pub async fn save_static_provider_credentials(
 
     let mut raw_fields: HashMap<String, String> = serde_json::from_str(&credentials_json)
         .map_err(|e| AppError::InvalidInput(format!("Invalid credentials payload: {e}")))?;
+    let bucket = normalize_destination_bucket(&provider, bucket.as_deref(), &raw_fields)?;
     if let Some(bucket) = bucket.as_ref().filter(|value| !value.trim().is_empty()) {
         raw_fields.insert("bucket".into(), bucket.clone());
     }
@@ -72,6 +99,7 @@ pub async fn save_static_provider_credentials(
         bucket: bucket.clone(),
         prefix: prefix.clone(),
         active: true,
+        destination_ready: false,
     };
 
     context
@@ -91,11 +119,33 @@ pub async fn save_static_provider_credentials(
 }
 
 #[tauri::command]
+pub async fn check_shared_storage_bucket_access(
+    context: State<'_, AppContext>,
+    profile_id: String,
+) -> Result<Option<&'static str>, FrontendError> {
+    Ok(bucket_access::check(context.inner(), &profile_id)
+        .await
+        .err())
+}
+
+#[tauri::command]
 pub async fn test_shared_storage_connection(
     context: State<'_, AppContext>,
     profile_id: String,
+    prepare_destination: Option<bool>,
 ) -> Result<SharedStorageTestResult, FrontendError> {
     info!("Testing shared storage connection for profile: {profile_id}");
+
+    let profile = SharedStorageManager::resolve_profile(context.inner(), Some(&profile_id)).await?;
+    if profile.profile.provider == StorageProvider::GoogleDrive {
+        return crate::services::shared_storage::drive_destination::verify(
+            context.inner(),
+            Some(&profile_id),
+            prepare_destination.unwrap_or(false),
+        )
+        .await
+        .map_err(Into::into);
+    }
 
     let remote = match build_remote_exec_from_state(context.inner()).await {
         Ok(remote) => remote,
@@ -112,6 +162,7 @@ pub async fn test_shared_storage_connection(
         &remote,
         &target_user,
         Some(&profile_id),
+        prepare_destination.unwrap_or(false),
     )
     .await
     .map_err(Into::into)
@@ -227,6 +278,46 @@ fn parse_storage_provider(provider: &str) -> Result<StorageProvider, FrontendErr
         .map_err(|_| AppError::InvalidInput("Unknown storage provider".into()).into())
 }
 
+fn normalize_destination_bucket(
+    provider: &StorageProvider,
+    bucket: Option<&str>,
+    fields: &HashMap<String, String>,
+) -> Result<Option<String>, FrontendError> {
+    let key = match provider {
+        StorageProvider::AzureBlob => "container",
+        StorageProvider::DigitalOceanSpaces => "space_name",
+        StorageProvider::BackblazeB2
+        | StorageProvider::AmazonS3
+        | StorageProvider::CloudflareR2
+        | StorageProvider::Wasabi
+        | StorageProvider::GenericS3
+        | StorageProvider::GoogleCloudStorage => "bucket",
+        _ => return Ok(None),
+    };
+    let bucket = bucket.map(str::trim).filter(|value| !value.is_empty());
+    let field = fields
+        .get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    if bucket
+        .zip(field)
+        .is_some_and(|(first, second)| first != second)
+    {
+        return Err(AppError::InvalidInput(format!("Conflicting destination name: {key}")).into());
+    }
+    let name = bucket
+        .or(field)
+        .ok_or_else(|| AppError::InvalidInput(format!("Missing required field: {key}")))?;
+    if matches!(name, "." | "..")
+        || name
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '\\' | ':'))
+    {
+        return Err(AppError::InvalidInput(format!("Invalid destination name: {key}")).into());
+    }
+    Ok(Some(name.to_owned()))
+}
+
 fn required_field<'a>(
     raw_fields: &'a HashMap<String, String>,
     key: &str,
@@ -257,6 +348,10 @@ fn build_storage_credentials(
     raw_fields: &HashMap<String, String>,
 ) -> Result<StorageCredential, FrontendError> {
     match provider {
+        StorageProvider::FastStore => Err(AppError::InvalidInput(
+            "FastStore must be connected with your FastStore account.".into(),
+        )
+        .into()),
         StorageProvider::BackblazeB2 => Ok(StorageCredential::BackblazeB2 {
             key_id: required_field(raw_fields, "key_id")?.to_string(),
             application_key: required_field(raw_fields, "application_key")?.to_string(),
@@ -754,6 +849,7 @@ pub async fn complete_oauth_authorization(
             .cloned()
             .or_else(|| session.oauth_fields.get("remote_path").cloned()),
         active: true,
+        destination_ready: false,
     };
     context
         .update_state(|state| {

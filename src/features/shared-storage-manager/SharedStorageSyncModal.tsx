@@ -6,6 +6,8 @@ import { ModalBody, ModalFrame } from "../../components/ui/ModalFrame";
 import { StorageDeleteAction } from "./StorageDeleteAction";
 import type { SharedStorageObjectEntry } from "../../lib/types";
 import { StorageBrowseStatus } from "./StorageBrowseStatus";
+import { StorageAnalyticsOption } from "./StorageAnalyticsOption";
+import { StorageTransferProviderSelect } from "./StorageTransferProviderSelect";
 import { useStorageBrowse } from "./useStorageBrowse";
 
 interface Props {
@@ -14,7 +16,7 @@ interface Props {
   instanceId: number | null;
   onClose: () => void;
   onLoadObjects: (instanceId: number) => Promise<SharedStorageObjectEntry[] | null>;
-  onConfirmSync: (selectedPaths: string[]) => Promise<void>;
+  onConfirmSync: (selectedPaths: string[], persistAnalytics?: boolean) => Promise<void>;
 }
 
 function buildChildrenMap(entries: SharedStorageObjectEntry[]) {
@@ -46,6 +48,8 @@ export function SharedStorageSyncModal({
   const browse = useStorageBrowse(open, instanceId, "cloud");
   const entries = browse.entries;
   const [loading, setLoading] = useState(false);
+  const [persistAnalytics, setPersistAnalytics] = useState(false);
+  useEffect(() => { setPersistAnalytics(false); }, [open, instanceId]);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ "/": true });
   const [pendingAction, setPendingAction] = useState<BlockingActionState | null>(null);
@@ -146,6 +150,8 @@ export function SharedStorageSyncModal({
         </div>
 
         <ModalBody className="px-5 py-4">
+          <StorageTransferProviderSelect disabled={busy || loading} />
+          <StorageAnalyticsOption checked={persistAnalytics} disabled={busy || loading} onChange={setPersistAnalytics} />
           <StorageBrowseStatus {...browse} onRefresh={browse.reload} onPrepareHelper={browse.prepareHelper} />
           {loading || (!browse.snapshot && browse.refreshing) ? (
             pendingAction ? <BlockingLoaderOverlay action={pendingAction} inline className="max-w-none p-4" /> : <p className="text-[1.2rem] text-[#b4c8de]">{translate("generated.e27db4f54bd77cb7")}</p>
@@ -180,7 +186,7 @@ export function SharedStorageSyncModal({
                   progress: null,
                   startedAt: Date.now()
                 });
-                await onConfirmSync(selectedPaths);
+                await onConfirmSync(selectedPaths, persistAnalytics);
                 setPendingAction(null);
               }}
             >

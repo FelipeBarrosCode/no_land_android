@@ -68,6 +68,34 @@ fn release_settings() -> AppResult<(String, String, String, String)> {
     Ok((url, digest.to_lowercase(), manifest, key))
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) async fn run_docker(
+    connection: &noland_ssh::Connection,
+    instance_id: u64,
+    args: &[&str],
+) -> AppResult<serde_json::Value> {
+    let script = include_str!("../../../scripts/runtime/run-managed-runtime.py");
+    let command = format!(
+        "python3 -I -c {} {instance_id} {}",
+        quote(script),
+        args.iter()
+            .map(|arg| quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let output = connection
+        .exec_pinned(&command, None, Duration::from_secs(240), 4 * 1024 * 1024)
+        .await
+        .map_err(|_| AppError::Command("Pinned Docker Runtime request failed".into()))?;
+    if output.status_code != 0 {
+        return Err(AppError::Command(
+            "Managed Docker Runtime rejected the request".into(),
+        ));
+    }
+    serde_json::from_str(&output.stdout)
+        .map_err(|_| AppError::Serialization("Invalid Docker Runtime result".into()))
+}
+
 pub async fn run(remote: &RemoteExec, user: &str, args: &[&str]) -> AppResult<serde_json::Value> {
     let command = format!(
         "sudo -n -i -u {} -- {} {}",

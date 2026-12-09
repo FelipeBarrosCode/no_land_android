@@ -410,6 +410,8 @@ pub fn run() {
                 .start_event_bridge(app.handle().clone());
             let mut stream_state = moonlight_manager.runtime.subscribe_state();
             let stream_network_context = context.clone();
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            let docker_relay = moonlight_manager.docker_relay.clone();
             tauri::async_runtime::spawn(async move {
                 while stream_state.changed().await.is_ok() {
                     let active = !matches!(
@@ -417,6 +419,15 @@ pub fn run() {
                         moonlight::domain::SessionState::Idle
                     );
                     stream_network_context.set_stream_network_active(active);
+                    #[cfg(any(target_os = "ios", target_os = "android"))]
+                    if !active {
+                        let mut session = docker_relay.lock().await;
+                        if matches!(*stream_state.borrow(), moonlight::domain::SessionState::Idle) {
+                            if let Some(relay) = session.take() {
+                                relay.stop().await;
+                            }
+                        }
+                    }
                 }
                 stream_network_context.set_stream_network_active(false);
             });
@@ -615,6 +626,11 @@ pub fn run() {
             test_shared_storage_config,
             list_storage_providers,
             save_static_provider_credentials,
+            check_shared_storage_bucket_access,
+            connect_faststore_repository,
+            quicksave_staging_connect,
+            quicksave_staging_disconnect,
+            quicksave_staging_status,
             test_shared_storage_connection,
             get_shared_storage_profiles,
             set_active_shared_storage_profile,

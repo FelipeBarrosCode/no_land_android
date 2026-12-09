@@ -127,7 +127,7 @@ impl RemoteExec {
         }
     }
 
-    fn connection(&self) -> AppResult<Connection> {
+    pub(crate) fn connection(&self) -> AppResult<Connection> {
         let key = super::ssh_keys::mobile::load_private_key(Path::new(&self.private_key_path))?;
         let known_hosts = Path::new(&self.private_key_path)
             .parent()
@@ -140,6 +140,21 @@ impl RemoteExec {
             private_key: Arc::new(key),
             known_hosts,
         })
+    }
+
+    pub(crate) async fn ssh_bounded(
+        &self,
+        command: &str,
+        input: Vec<u8>,
+        timeout: Duration,
+        stdout_limit: usize,
+    ) -> AppResult<ExecOutput> {
+        let mut input = zeroize::Zeroizing::new(input);
+        let connection = self.connection()?;
+        connection
+            .exec_bounded(command, std::mem::take(&mut *input), timeout, stdout_limit)
+            .await
+            .map_err(ssh_error)
     }
 
     pub fn ssh(&self, command: &str, timeout: Duration) -> AppResult<ExecOutput> {
