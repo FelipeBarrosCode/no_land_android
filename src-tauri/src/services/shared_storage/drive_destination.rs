@@ -182,8 +182,7 @@ pub(crate) async fn verify(
                     .get(&reference.id)
                     .is_some_and(|saved| {
                         saved.provider_fields == active.provider_fields
-                            && serde_json::to_value(&saved.credentials).ok()
-                                == serde_json::to_value(&active.credentials).ok()
+                            && saved.credentials == active.credentials
                     })
                 {
                     matched = true;
@@ -193,10 +192,6 @@ pub(crate) async fn verify(
         })
         .await?;
     if !matched
-        || context
-            .storage_catalog_epoch
-            .load(std::sync::atomic::Ordering::SeqCst)
-            != epoch
         || !updated.shared_storage_profiles.iter().any(|p| {
             p.id == active.profile.id
                 && p.prefix == active.profile.prefix

@@ -424,115 +424,96 @@ impl InstanceLifecycleService {
         result
     }
 
-    /// Manually destroy a provisioned instance without a Shared Storage backup.
-    /// Automatic lifecycle actions must keep their own seal/backup safeguards.
-    pub async fn destroy_instance(context: &AppContext, instance_id: u64) -> AppResult<()> {
-        context.feedback.checkpoint(context, false).await;
+    /// Destroy skips backup. Wait for confirmed provider deletion before teardown.
+    pub(crate) async fn destroy_instance(
+        context: &AppContext,
+        instance_id: u64,
+        teardown_after_confirmation: impl std::future::Future<Output = ()>,
+    ) -> AppResult<()> {
         Self::acquire_lock(instance_id, "destroy").await?;
-
-        let result = async {
-            let (wireguard_config_path, should_clear_active_wireguard_state) = {
-                let state = context.state.read().await;
-                let record_path = state
-                    .provisioned_servers
-                    .iter()
-                    .find(|record| record.instance_id == instance_id)
-                    .map(|record| record.wireguard_config_path.clone())
-                    .unwrap_or_default();
-                let active_path = state.wireguard.config_path.clone();
-                let path = if !record_path.trim().is_empty() {
-                    record_path
-                } else {
-                    active_path.clone()
-                };
-                let should_clear_active = !path.trim().is_empty() && path == active_path;
-                (path, should_clear_active)
-            };
-
-            let api_key = {
-                let state = context.state.read().await;
-                state.credentials.vast_api_key.clone()
-            };
-
-            if api_key.trim().is_empty() {
-                return Err(AppError::InvalidInput(
-                    "Vast API key is missing.".to_string(),
-                ));
-            }
-
-            let vast = VastApiClient::new(
-                context.http_client.clone(),
-                context.config.vast_base_url.clone(),
-                api_key,
-            );
-
-            let confirmed = vast.destroy_instance(instance_id).await?;
-            // Preserve legacy cleanup on other 2xx responses, but do not claim terminal evidence.
-            if confirmed {
-                context.feedback.milestone(context, instance_id, super::feedback::outbox::Milestone::Destroyed).await;
-            } else {
-                context.feedback.unknown_missing(context, &[instance_id]).await;
-            }
-
-            if !wireguard_config_path.trim().is_empty() {
-                let config_path = Path::new(&wireguard_config_path);
-                if let Err(error) = teardown_local_wireguard_client(config_path) {
-                    warn!(
-                        instance_id = instance_id,
-                        config_path = %config_path.display(),
-                        "Failed to stop local WireGuard tunnel immediately after destroy: {}",
-                        error
-                    );
-                }
-            }
-
-            match vast.list_instances().await {
-                Ok(owned_instances) => {
-                    Self::reconcile_owned_instances(context, &owned_instances).await?;
-                }
-                Err(error) => {
-                    info!(
-                        instance_id = instance_id,
-                        "Destroy succeeded but rented-instance refresh failed; falling back to targeted local cleanup: {}",
-                        error
-                    );
-
-                    if !wireguard_config_path.trim().is_empty() {
-                        let config_path = Path::new(&wireguard_config_path);
-                        if let Err(error) = teardown_local_wireguard_client(config_path) {
-                            warn!(
-                                instance_id = instance_id,
-                                config_path = %config_path.display(),
-                                "Failed to stop local WireGuard tunnel during destroy cleanup: {}",
-                                error
-                            );
-                        }
-
-                        remove_local_wireguard_config(config_path)?;
-                    }
-
-                    let _ = context
-                        .update_state(|state| {
-                            state.instance = crate::models::app_state::InstanceState::default();
-                            if should_clear_active_wireguard_state {
-                                state.wireguard = crate::models::app_state::WireGuardState::default();
-                                state.moonlight.host_address.clear();
-                            }
-                            state
-                                .provisioned_servers
-                                .retain(|s| s.instance_id != instance_id);
-                        })
-                        .await;
-                }
-            }
-
-            info!(instance_id = instance_id, "Instance destroyed successfully");
-            Ok(())
+        let _action = InstanceActionGuard { instance_id };
+        let state = context.load_state().await;
+        let api_key = state.credentials.vast_api_key;
+        if api_key.trim().is_empty() {
+            return Err(AppError::InvalidInput("Vast API key is missing.".into()));
         }
-        .await;
+        let wireguard_path = state
+            .provisioned_servers
+            .iter()
+            .find(|record| record.instance_id == instance_id)
+            .map(|record| record.wireguard_config_path.clone())
+            .filter(|path| !path.trim().is_empty())
+            .or_else(|| {
+                (state.instance.instance_id == Some(instance_id))
+                    .then_some(state.wireguard.config_path)
+            })
+            .unwrap_or_default();
+        let vast = VastApiClient::new(
+            context.http_client.clone(),
+            context.config.vast_base_url.clone(),
+            api_key.clone(),
+        );
+        if !vast.destroy_instance(instance_id).await? {
+            return Err(AppError::Api(
+                "Vast did not confirm instance destruction".into(),
+            ));
+        }
+        teardown_after_confirmation.await;
+        context
+            .feedback
+            .milestone(
+                context,
+                instance_id,
+                super::feedback::outbox::Milestone::Destroyed,
+            )
+            .await;
 
-        Self::release_lock(instance_id).await;
-        result
+        // The response confirms this rental, not the rest of the inventory.
+        let provisioning = context.orchestration_guard.lock().await;
+        let latest = context.load_state().await;
+        if latest.credentials.vast_api_key == api_key
+            && !wireguard_path.trim().is_empty()
+            && !latest.provisioned_servers.iter().any(|record| {
+                record.instance_id != instance_id && record.wireguard_config_path == wireguard_path
+            })
+            && (latest.instance.instance_id == Some(instance_id)
+                || latest.wireguard.config_path != wireguard_path)
+        {
+            let path = Path::new(&wireguard_path);
+            if let Err(error) = teardown_local_wireguard_client(path) {
+                warn!(instance_id, %error, "Failed to stop the destroyed rental's local tunnel");
+            }
+            if let Err(error) = remove_local_wireguard_config(path) {
+                warn!(instance_id, %error, "Failed to remove the destroyed rental's local config");
+            }
+        }
+        if let Err(error) = context
+            .update_state(|state| {
+                if state.credentials.vast_api_key != api_key {
+                    return;
+                }
+                state
+                    .provisioned_servers
+                    .retain(|record| record.instance_id != instance_id);
+                if state.instance.instance_id == Some(instance_id) {
+                    state.instance = InstanceState::default();
+                    state.wireguard = WireGuardState::default();
+                    state.moonlight = MoonlightState::default();
+                    if !*provisioning {
+                        state.selected_offer = None;
+                        state.orchestration_state = OrchestrationState::Idle;
+                    }
+                }
+                if state.post_wireguard_setup.current_instance_id == Some(instance_id) {
+                    state.post_wireguard_setup = PostWireGuardSetupState::default();
+                }
+            })
+            .await
+        {
+            warn!(instance_id, %error, "Provider confirmed destruction but local cleanup could not be saved");
+        }
+        info!(instance_id, "Instance destroyed successfully");
+        Ok(())
     }
 
     /// Run backup before pause if shared storage is configured.

@@ -32,7 +32,7 @@ function storage(initial = {}) {
 }
 function load(path, window, dependencies = {}) {
   const exports = {};
-  const js = ts.transpileModule(read(path), {
+  const js = ts.transpileModule(read(path).replaceAll('import.meta.env.DEV', 'false'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   vm.runInNewContext(js, { exports, window, require: (id) => {

@@ -63,7 +63,7 @@ test("browse freezes keys and profile fields from memory without invoking secure
   assert.match(key, /bytes\.fill\(0\)/);
   assert.doesNotMatch(key, /\.await|load_state|Keychain|keyring/);
   const profile = functionSource(read("services/shared_storage/shared_storage_manager.rs"), "profile_from_state");
-  assert.match(profile, /state\.shared_storage_credentials\.profiles/);
+  assert.match(profile, /state\s*\.shared_storage_credentials\s*\.profiles/);
   assert.doesNotMatch(profile, /\.await|load_state|retrieve_credentials|refresh_oauth_if_needed\(/);
 });
 

@@ -4686,13 +4686,16 @@ async fn teardown_local_instance_session(
     context: &AppContext,
     moonlight: &MoonlightManager,
     instance_id: u64,
+    destroyed: bool,
 ) {
     context
         .feedback
         .observe_frame(context, &moonlight.runtime.latest_statistics())
         .await;
     context.feedback.checkpoint(context, false).await;
-    if let Err(error) = MicPassthroughService::disable(context, instance_id).await {
+    if destroyed {
+        MicPassthroughService::stop_for_destroyed_instance(instance_id).await;
+    } else if let Err(error) = MicPassthroughService::disable(context, instance_id).await {
         if !matches!(error, AppError::InvalidInput(_)) {
             warn!(
                 instance_id = instance_id,
@@ -4737,7 +4740,8 @@ pub async fn pause_instance(
     moonlight: State<'_, MoonlightManager>,
     instance_id: u64,
 ) -> Result<(), FrontendError> {
-    teardown_local_instance_session(&app, context.inner(), moonlight.inner(), instance_id).await;
+    teardown_local_instance_session(&app, context.inner(), moonlight.inner(), instance_id, false)
+        .await;
 
     InstanceLifecycleService::pause_instance(context.inner(), instance_id)
         .await
@@ -4751,11 +4755,28 @@ pub async fn destroy_instance(
     moonlight: State<'_, MoonlightManager>,
     instance_id: u64,
 ) -> Result<(), FrontendError> {
-    teardown_local_instance_session(&app, context.inner(), moonlight.inner(), instance_id).await;
-
-    InstanceLifecycleService::destroy_instance(context.inner(), instance_id)
+    InstanceLifecycleService::destroy_instance(context.inner(), instance_id, async {
+        if tokio::time::timeout(
+            Duration::from_secs(8),
+            teardown_local_instance_session(
+                &app,
+                context.inner(),
+                moonlight.inner(),
+                instance_id,
+                true,
+            ),
+        )
         .await
-        .map_err(Into::into)
+        .is_err()
+        {
+            warn!(
+                instance_id,
+                "Local stream teardown timed out after destruction"
+            );
+        }
+    })
+    .await
+    .map_err(Into::into)
 }
 
 fn desired_display_profile(

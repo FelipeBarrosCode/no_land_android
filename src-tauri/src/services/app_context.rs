@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Instant,
 };
 
@@ -46,6 +46,7 @@ pub struct AppContext {
     pub stream_network_active: Arc<AtomicBool>,
     pub network_allocation_lock: Arc<Mutex<()>>,
     pub connection_decisions: Arc<Mutex<HashMap<u64, ConnectionDecisionState>>>,
+    pub(crate) storage_catalog_epoch: Arc<AtomicU64>,
     pub shared_storage_progress: tokio::sync::broadcast::Sender<SharedStorageProgressEvent>,
     pub shared_storage_restore_completed:
         tokio::sync::broadcast::Sender<SharedStorageRestoreCompletedEvent>,
@@ -114,6 +115,7 @@ impl AppContext {
             stream_network_active: Arc::new(AtomicBool::new(false)),
             network_allocation_lock: Arc::new(Mutex::new(())),
             connection_decisions: Arc::new(Mutex::new(HashMap::new())),
+            storage_catalog_epoch: Arc::new(AtomicU64::new(0)),
             shared_storage_progress: tokio::sync::broadcast::channel(64).0,
             shared_storage_restore_completed: tokio::sync::broadcast::channel(16).0,
             active_agent_operations: Arc::new(RwLock::new(ActiveAgentOperations::default())),
@@ -189,6 +191,7 @@ impl AppContext {
         update(&mut next_state);
         next_state.normalize_feedback_identifiers();
         self.state_store.save_state(&next_state).await?;
+        self.invalidate_storage_catalog(&state, &next_state);
         *state = next_state.clone();
         drop(state);
         // Feedback errors remain isolated from the operational atomic state transaction.
@@ -205,10 +208,21 @@ impl AppContext {
         // with updates so an older snapshot cannot erase a just-saved choice.
         let mut state = self.state.write().await;
         let fresh_state = self.state_store.load_state().await?;
+        self.invalidate_storage_catalog(&state, &fresh_state);
         *state = fresh_state;
         drop(state);
         self.feedback.state_reloaded(self).await;
         Ok(self.load_state().await)
+    }
+
+    // Update the generation under the same lock that publishes the new state.
+    fn invalidate_storage_catalog(&self, current: &PersistedAppState, next: &PersistedAppState) {
+        if current.credentials.vast_api_key != next.credentials.vast_api_key
+            || current.shared_storage_profiles != next.shared_storage_profiles
+            || current.shared_storage_credentials != next.shared_storage_credentials
+        {
+            self.storage_catalog_epoch.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     pub async fn emit_progress(&self, app: &AppHandle, event: ProvisioningEvent) {

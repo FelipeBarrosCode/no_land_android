@@ -29,6 +29,8 @@ pub use russh::ChannelMsg as Message;
 pub enum Error {
     #[error("SSH operation timed out")]
     Timeout,
+    #[error("SSH command output exceeded its limit")]
+    OutputLimit,
     #[error("SSH authentication was rejected")]
     Authentication,
     #[error("SSH failure: {0}")]
@@ -172,7 +174,7 @@ impl Connection {
         stdin: Option<Vec<u8>>,
         limit: Option<Duration>,
     ) -> Result<ExecOutput, Error> {
-        self.exec_with_host_policy(command, stdin, limit, true)
+        self.exec_with_host_policy(command, stdin, limit, true, None)
             .await
     }
 
@@ -182,8 +184,25 @@ impl Connection {
         stdin: Option<Vec<u8>>,
         limit: Duration,
     ) -> Result<ExecOutput, Error> {
-        self.exec_with_host_policy(command, stdin, Some(limit), false)
+        self.exec_with_host_policy(command, stdin, Some(limit), false, None)
             .await
+    }
+
+    pub async fn exec_bounded(
+        &self,
+        command: &str,
+        stdin: Vec<u8>,
+        timeout: Duration,
+        stdout_limit: usize,
+    ) -> Result<ExecOutput, Error> {
+        self.exec_with_host_policy(
+            command,
+            Some(stdin),
+            Some(timeout),
+            true,
+            Some(stdout_limit),
+        )
+        .await
     }
 
     async fn exec_with_host_policy(
@@ -192,8 +211,10 @@ impl Connection {
         stdin: Option<Vec<u8>>,
         limit: Option<Duration>,
         enroll: bool,
+        stdout_limit: Option<usize>,
     ) -> Result<ExecOutput, Error> {
         let started = Instant::now();
+        let stdin = stdin.map(Zeroizing::new);
         let operation = async {
             let session = self.connect_with_host_policy(enroll).await?;
             let result = async {
@@ -205,7 +226,6 @@ impl Connection {
                 // window before consuming all stdin (clipboard and storage payloads).
                 let write_input = async {
                     if let Some(bytes) = stdin {
-                        let bytes = Zeroizing::new(bytes);
                         writer.data(&bytes[..]).await?;
                     }
                     writer.eof().await?;
@@ -217,9 +237,22 @@ impl Connection {
                     let mut status = -1;
                     while let Some(message) = reader.wait().await {
                         match message {
-                            ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                            ChannelMsg::Data { data } => {
+                                if stdout_limit.is_some_and(|limit| {
+                                    data.len() > limit.saturating_sub(stdout.len())
+                                }) {
+                                    return Err(Error::OutputLimit);
+                                }
+                                stdout.extend_from_slice(&data);
+                            }
                             ChannelMsg::ExtendedData { data, .. } => {
-                                stderr.extend_from_slice(&data)
+                                const STDERR_LIMIT: usize = 16 * 1024;
+                                if stdout_limit.is_some()
+                                    && data.len() > STDERR_LIMIT.saturating_sub(stderr.len())
+                                {
+                                    return Err(Error::OutputLimit);
+                                }
+                                stderr.extend_from_slice(&data);
                             }
                             ChannelMsg::ExitStatus { exit_status } => status = exit_status as i32,
                             ChannelMsg::ExitSignal { .. } => status = 255,

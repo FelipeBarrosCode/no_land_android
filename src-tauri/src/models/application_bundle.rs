@@ -30,7 +30,7 @@ pub enum SharedStorageStatus {
     Unreachable,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum StorageCredential {
     S3 {
@@ -194,7 +194,7 @@ pub struct ProviderSelectOption {
 
 // ─── Profile Reference (persisted in app state) ────────────
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileReference {
     pub id: String,

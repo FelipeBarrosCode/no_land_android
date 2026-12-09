@@ -142,6 +142,21 @@ impl RemoteExec {
         })
     }
 
+    pub(crate) async fn ssh_bounded(
+        &self,
+        command: &str,
+        input: Vec<u8>,
+        timeout: Duration,
+        stdout_limit: usize,
+    ) -> AppResult<ExecOutput> {
+        let mut input = zeroize::Zeroizing::new(input);
+        let connection = self.connection()?;
+        connection
+            .exec_bounded(command, std::mem::take(&mut *input), timeout, stdout_limit)
+            .await
+            .map_err(ssh_error)
+    }
+
     pub fn ssh(&self, command: &str, timeout: Duration) -> AppResult<ExecOutput> {
         self.execute(command, None, Some(timeout))
     }

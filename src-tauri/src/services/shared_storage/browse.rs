@@ -822,7 +822,6 @@ mod tests {
                 .refresh(before.scope.clone(), revision, |_| async {
                     Ok(vec![SharedStorageObjectEntry {
                         path: "/catalog/private".into(),
-                        upload_unavailable_reason: None,
                         name: "private".into(),
                         parent_path: "/catalog".into(),
                         is_dir: true,
@@ -868,7 +867,6 @@ mod tests {
             .refresh(before.scope.clone(), revision, |_| async {
                 Ok(vec![SharedStorageObjectEntry {
                     path: "/apps/private".into(),
-                    upload_unavailable_reason: None,
                     name: "last known".into(),
                     parent_path: "/apps".into(),
                     is_dir: true,

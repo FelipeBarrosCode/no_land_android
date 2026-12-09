@@ -1,7 +1,6 @@
 use super::{
     agent_handoff::{emit_operation_progress, wait_for_agent_operation_with},
     agent_runtime::{call_agent_raw, ensure_state_agent},
-    docker_upload,
     operation_submission::{submit_with_id, SubmissionAttemptError, SubmissionFailure},
     shared_storage_manager::SharedStorageManager,
 };
@@ -12,32 +11,6 @@ use crate::services::{
 };
 use serde_json::{json, Value};
 use std::time::Duration;
-
-enum DeletionAgent<'a> {
-    Vm(&'a RemoteExec),
-    Docker(docker_upload::Agent),
-}
-
-impl DeletionAgent<'_> {
-    async fn call(&self, method: &str, params: Value) -> AppResult<Value> {
-        match self {
-            Self::Vm(remote) => call_agent_raw(remote, method, params).await,
-            Self::Docker(agent) => agent.call(method, params).await,
-        }
-    }
-
-    fn submission_error(&self, error: AppError) -> SubmissionAttemptError {
-        match error {
-            AppError::Provisioning(message)
-                if matches!(self, Self::Docker(_))
-                    || message.starts_with("state-agent StartDeletion:") =>
-            {
-                SubmissionAttemptError::Rejected(message)
-            }
-            _ => SubmissionAttemptError::Unavailable,
-        }
-    }
-}
 
 impl SharedStorageManager {
     pub async fn deletion_request(
@@ -67,28 +40,7 @@ impl SharedStorageManager {
             selected_paths,
             plan_id,
             params,
-            DeletionAgent::Vm(remote),
-        )
-        .await
-    }
-
-    pub(crate) async fn docker_cloud_deletion(
-        context: &AppContext,
-        remote: &RemoteExec,
-        instance_id: u64,
-        selected_paths: Option<&[String]>,
-        plan_id: Option<&str>,
-    ) -> AppResult<Value> {
-        let agent = docker_upload::Agent::connect(context, remote, instance_id).await?;
-        let mut params = docker_upload::deletion_credentials(context, &agent).await?;
-        params["target"] = json!("cloud");
-        deletion_request(
-            context,
-            instance_id,
-            selected_paths,
-            plan_id,
-            params,
-            DeletionAgent::Docker(agent),
+            remote,
         )
         .await
     }
@@ -100,12 +52,11 @@ async fn deletion_request(
     selected_paths: Option<&[String]>,
     plan_id: Option<&str>,
     mut params: Value,
-    agent: DeletionAgent<'_>,
+    remote: &RemoteExec,
 ) -> AppResult<Value> {
-    let agent = &agent;
     let Some(id) = plan_id else {
         params["selected_paths"] = json!(selected_paths.unwrap_or_default());
-        return agent.call("PrepareDeletion", params).await;
+        return call_agent_raw(remote, "PrepareDeletion", params).await;
     };
     uuid::Uuid::parse_str(id)
         .map_err(|_| AppError::InvalidInput("Invalid deletion preview".into()))?;
@@ -127,10 +78,16 @@ async fn deletion_request(
         |_| {
             let params = params.clone();
             async move {
-                agent
-                    .call("StartDeletion", params)
+                call_agent_raw(remote, "StartDeletion", params)
                     .await
-                    .map_err(|error| agent.submission_error(error))
+                    .map_err(|error| match error {
+                        AppError::Provisioning(message)
+                            if message.starts_with("state-agent StartDeletion:") =>
+                        {
+                            SubmissionAttemptError::Rejected(message)
+                        }
+                        _ => SubmissionAttemptError::Unavailable,
+                    })
             }
         },
         |status| emit_operation_progress(context, instance_id, "delete", id, status),
@@ -155,12 +112,12 @@ async fn deletion_request(
         Duration::from_secs(2 * 60 * 60),
         submission.status,
         |operation| async move {
-            agent
-                .call(
-                    "GetOperationStatus",
-                    json!({"operation_id": operation, "projection":"progress"}),
-                )
-                .await
+            call_agent_raw(
+                remote,
+                "GetOperationStatus",
+                json!({"operation_id": operation, "projection":"progress"}),
+            )
+            .await
         },
     )
     .await
