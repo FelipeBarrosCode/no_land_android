@@ -92,6 +92,8 @@ tauri-plugin-updater = "2.14.1"
 
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 noland-ssh = { path = "crates/noland-ssh" }
+noland-network-agent = { path = "../network-agent", features = ["docker-relay"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rand-ssh = { package = "rand", version = "0.10" }
 zeroize = "1"
 

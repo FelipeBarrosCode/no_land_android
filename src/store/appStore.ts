@@ -1376,7 +1376,14 @@ export const useAppStore = create<AppStore>((set, get) => {
       });
       beginProvisioningBlock(translate("generated.0cad13633ca98925"));
       try {
-        const mode = await resumeProvisioningExistingInstance(instanceId);
+        const mode = await resumeProvisioningExistingInstance(
+          instanceId,
+          get().rentedInstances.some(instance => instance.instanceId === instanceId && instance.executionBackend === "docker"),
+        );
+        if (mode === "docker_ready") {
+          endProvisioningBlock();
+          return mode;
+        }
         const [appState, postWireguardSetup] = await Promise.all([
           getAppState(),
           getSetupStatus(),
@@ -1407,7 +1414,10 @@ export const useAppStore = create<AppStore>((set, get) => {
       set({ provisioningModalDismissed: false });
       beginProvisioningBlock(translate("generated.39caee49c0f6c0c0"));
       try {
-        const mode = await startPlayExistingInstance(instanceId);
+        const mode = await startPlayExistingInstance(
+          instanceId,
+          get().rentedInstances.some(instance => instance.instanceId === instanceId && instance.executionBackend === "docker"),
+        );
 
         const appState = await getAppState();
         const embeddedMoonlightStatus = await getInstanceMoonlightPipelineStatus(instanceId).catch(() => null);

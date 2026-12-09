@@ -33,6 +33,9 @@ pub struct MoonlightManager {
     pub secret_store: Arc<dyn SecretStore>,
     pub pairing_sessions: PairingSessionStore,
     pub runtime: MoonlightRuntimeHandle,
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) docker_relay:
+        Arc<tokio::sync::Mutex<Option<crate::services::docker_stream_transport::RelaySession>>>,
     pub input: Arc<InputManager>,
     pub active_session_preferences: Arc<Mutex<Option<StreamPreferences>>>,
     /// Instance whose independent microphone path should be stopped when the
@@ -51,6 +54,8 @@ impl MoonlightManager {
             secret_store: Arc::new(FileSecretStore::new(identity_dir)),
             pairing_sessions: PairingSessionStore::default(),
             runtime,
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            docker_relay: Arc::new(tokio::sync::Mutex::new(None)),
             input,
             active_session_preferences: Arc::new(Mutex::new(None)),
             active_stream_instance_id: Arc::new(Mutex::new(None)),

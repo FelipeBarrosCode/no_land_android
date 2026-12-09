@@ -183,8 +183,9 @@ impl Connection {
         command: &str,
         stdin: Option<Vec<u8>>,
         limit: Duration,
+        stdout_limit: usize,
     ) -> Result<ExecOutput, Error> {
-        self.exec_with_host_policy(command, stdin, Some(limit), false, None)
+        self.exec_with_host_policy(command, stdin, Some(limit), false, Some(stdout_limit))
             .await
     }
 

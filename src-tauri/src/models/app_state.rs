@@ -659,6 +659,9 @@ pub struct ServerPreferencesUpdate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RentedInstanceSummary {
+    pub execution_backend:
+        Option<noland_network_contracts::runtime_qualification::ExecutionBackend>,
+    pub docker_test_enabled: bool,
     #[serde(default)]
     pub performance_overlay_enabled: bool,
     pub instance_id: u64,

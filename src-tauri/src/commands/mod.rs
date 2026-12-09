@@ -1710,6 +1710,7 @@ async fn start_android_stream(
     app_id: u32,
     prepared: &moonlight_launch::PreparedStreamStart,
     deploy_network_agent: bool,
+    docker: bool,
 ) -> Result<MoonlightStartStreamResponse, FrontendError> {
     let (stream_window, mut startup, instance_id) = {
         let _bookkeeping = ANDROID_STREAM_BOOKKEEPING.lock().await;
@@ -1797,7 +1798,9 @@ async fn start_android_stream(
 
     let _bookkeeping = ANDROID_STREAM_BOOKKEEPING.lock().await;
     startup.check()?;
-    schedule_microphone_for_game_stream(context, moonlight, host_id, startup.generation).await;
+    if !docker {
+        schedule_microphone_for_game_stream(context, moonlight, host_id, startup.generation).await;
+    }
     startup.check()?;
     android::present_generation(startup.generation).map_err(moonlight_frontend_error)?;
     let preferred_capture_mode = match prepared.preferences.input.mouse_mode {
@@ -1807,7 +1810,9 @@ async fn start_android_stream(
     activate_native_stream_input(&stream_window, preferred_capture_mode)
         .map_err(moonlight_frontend_error)?;
     startup.check()?;
-    start_network_monitor(app, prepared.host_address.clone()).await;
+    if !docker {
+        start_network_monitor(app, prepared.host_address.clone()).await;
+    }
     startup.check()?;
     let state = moonlight
         .runtime
@@ -1839,7 +1844,7 @@ async fn start_embedded_stream_for_host(
         .map_err(moonlight_frontend_error)?;
     let client = ReqwestGameStreamHttpClient::new(moonlight.secret_store.clone())
         .map_err(moonlight_frontend_error)?;
-    let mut prepared = match moonlight_launch::start_stream_request(
+    let prepared = match moonlight_launch::start_stream_request(
         moonlight.repository.as_ref(),
         moonlight.secret_store.as_ref(),
         &client,
@@ -1904,10 +1909,25 @@ async fn start_embedded_stream_for_host(
         Err(error) => return Err(moonlight_frontend_error(error)),
     };
 
-    prepare_performance_overlay(context, moonlight, &host_id, &mut prepared.preferences).await?;
+    present_embedded_stream(app, context, moonlight, &host_id, app_id, prepared, false).await
+}
+
+async fn present_embedded_stream(
+    app: &AppHandle,
+    context: &AppContext,
+    moonlight: &MoonlightManager,
+    host_id: &str,
+    app_id: u32,
+    mut prepared: moonlight_launch::PreparedStreamStart,
+    docker: bool,
+) -> Result<MoonlightStartStreamResponse, FrontendError> {
+    prepare_performance_overlay(context, moonlight, host_id, &mut prepared.preferences).await?;
     #[cfg(target_os = "android")]
     {
-        start_android_stream(app, context, moonlight, &host_id, app_id, &prepared, false).await
+        start_android_stream(
+            app, context, moonlight, host_id, app_id, &prepared, false, docker,
+        )
+        .await
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -1973,27 +1993,30 @@ async fn start_embedded_stream_for_host(
             *active_preferences = Some(prepared.preferences.clone());
         }
 
-        if let Err(error) = start_runtime_with_connection_repair(
-            context,
-            moonlight,
-            &host_id,
-            NativeStartRequest {
-                host_id: host_id.clone(),
-                app_id,
-                host_address: prepared.host_address.clone(),
-                app_version: prepared.app_version.clone(),
-                gfe_version: prepared.gfe_version.clone(),
-                session_url: prepared.launch_result.rtsp_session_url.clone(),
-                server_codec_mode_support: prepared.server_codec_mode_support,
-                preferences: prepared.preferences.clone(),
-                supported_video_formats: prepared.supported_video_formats,
-                remote_input_key: prepared.remote_input_key,
-                remote_input_iv: prepared.remote_input_iv,
-                session_generation: 0,
-            },
-        )
-        .await
-        {
+        let request = NativeStartRequest {
+            host_id: host_id.to_owned(),
+            app_id,
+            host_address: prepared.host_address.clone(),
+            app_version: prepared.app_version.clone(),
+            gfe_version: prepared.gfe_version.clone(),
+            session_url: prepared.launch_result.rtsp_session_url.clone(),
+            server_codec_mode_support: prepared.server_codec_mode_support,
+            preferences: prepared.preferences.clone(),
+            supported_video_formats: prepared.supported_video_formats,
+            remote_input_key: prepared.remote_input_key,
+            remote_input_iv: prepared.remote_input_iv,
+            session_generation: 0,
+        };
+        let started = if docker {
+            moonlight
+                .runtime
+                .start(request)
+                .await
+                .map_err(moonlight_frontend_error)
+        } else {
+            start_runtime_with_connection_repair(context, moonlight, host_id, request).await
+        };
+        if let Err(error) = started {
             context.set_stream_network_active(false);
             let _ = moonlight.runtime.detach_surface().await;
             if let Ok(mut active_preferences) = moonlight.active_session_preferences.lock() {
@@ -2003,7 +2026,9 @@ async fn start_embedded_stream_for_host(
             return Err(error);
         }
 
-        schedule_microphone_for_game_stream(context, moonlight, &host_id).await;
+        if !docker {
+            schedule_microphone_for_game_stream(context, moonlight, host_id).await;
+        }
 
         present_stream_window(&stream_window).map_err(moonlight_frontend_error)?;
         let preferred_capture_mode = match prepared.preferences.input.mouse_mode {
@@ -2011,7 +2036,9 @@ async fn start_embedded_stream_for_host(
             crate::moonlight::domain::MouseMode::Absolute => CaptureMouseMode::Absolute,
         };
         let _ = activate_native_stream_input(&stream_window, preferred_capture_mode);
-        start_network_monitor(app, prepared.host_address.clone()).await;
+        if !docker {
+            start_network_monitor(app, prepared.host_address.clone()).await;
+        }
 
         let state = moonlight
             .runtime
@@ -2527,8 +2554,47 @@ fn wireguard_status_for_setup_stage(
 pub async fn resume_provisioning_existing_instance(
     app: AppHandle,
     instance_id: u64,
+    docker: Option<bool>,
     context: State<'_, AppContext>,
 ) -> Result<String, FrontendError> {
+    if docker.unwrap_or(false) {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            use crate::services::docker_play;
+            let (snapshot, instance) =
+                docker_play::owned_rental(context.inner(), instance_id).await?;
+            let _action = InstanceLifecycleService::begin_action(
+                context.inner(),
+                instance_id,
+                "Docker provisioning",
+            )
+            .await?;
+            let moonlight = app.state::<MoonlightManager>();
+            if context.is_stream_network_active() {
+                return Err(AppError::InvalidInput(
+                    "Stop streaming before preparing a Docker rental".into(),
+                )
+                .into());
+            }
+            let connection = docker_play::connection(context.inner(), &snapshot, &instance)?;
+            docker_play::verify_container(&connection, instance.id).await?;
+            let (_, relay) = docker_play::prepare(
+                context.inner(),
+                moonlight.inner(),
+                &snapshot,
+                &instance,
+                &connection,
+            )
+            .await?;
+            relay.stop().await;
+            return Ok("docker_ready".into());
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        return Err(AppError::InvalidInput(
+            "Docker test provisioning is unavailable in this client".into(),
+        )
+        .into());
+    }
     let snapshot = context.reload_state_from_disk().await?;
     let server = snapshot
         .provisioned_servers
@@ -2646,7 +2712,17 @@ pub async fn resume_provisioning_existing_instance(
 pub async fn start_play_existing_instance(
     app: AppHandle,
     instance_id: u64,
+    docker: Option<bool>,
 ) -> Result<String, FrontendError> {
+    if docker.unwrap_or(false) {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        return start_docker_pc(&app, instance_id).await;
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        return Err(AppError::InvalidInput(
+            "Docker test streaming is unavailable in this client".into(),
+        )
+        .into());
+    }
     #[cfg(target_os = "windows")]
     {
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -2689,6 +2765,89 @@ pub async fn start_play_existing_instance(
         let moonlight = app.state::<MoonlightManager>();
         start_launch_pc_for_instance(&app, instance_id, context.inner(), moonlight.inner()).await
     }
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+async fn start_docker_pc(app: &AppHandle, instance_id: u64) -> Result<String, FrontendError> {
+    use crate::services::docker_play;
+
+    let context = app.state::<AppContext>();
+    let moonlight = app.state::<MoonlightManager>();
+    let (snapshot, instance) = docker_play::owned_rental(context.inner(), instance_id).await?;
+    let _action =
+        InstanceLifecycleService::begin_action(context.inner(), instance_id, "Docker Play").await?;
+    stop_active_stream_if_needed(app, moonlight.inner()).await?;
+    let mut relay_owner = moonlight.docker_relay.lock().await;
+    if let Some(previous) = relay_owner.take() {
+        previous.stop().await;
+    }
+    let connection = docker_play::connection(context.inner(), &snapshot, &instance)?;
+    let (host_id, relay) = docker_play::prepare(
+        context.inner(),
+        moonlight.inner(),
+        &snapshot,
+        &instance,
+        &connection,
+    )
+    .await?;
+    let client = ReqwestGameStreamHttpClient::new(moonlight.secret_store.clone())
+        .map_err(moonlight_frontend_error)?;
+    let apps = apps::list_remote_apps(
+        moonlight.repository.as_ref(),
+        moonlight.secret_store.as_ref(),
+        &client,
+        &host_id,
+        RefreshPolicy::UseCacheIfFresh,
+    )
+    .await
+    .map_err(moonlight_frontend_error)?;
+    let app_id = preferred_embedded_app(&apps)
+        .ok_or_else(|| {
+            AppError::Provisioning(
+                "No Sunshine applications were reported for this Docker rental".into(),
+            )
+        })?
+        .id;
+    docker_play::check_account(context.inner(), &snapshot).await?;
+    let mut prepared = moonlight_launch::start_stream_request(
+        moonlight.repository.as_ref(),
+        moonlight.secret_store.as_ref(),
+        &client,
+        &host_id,
+        app_id,
+        None,
+        false,
+    )
+    .await
+    .map_err(moonlight_frontend_error)?;
+    docker_play::use_loopback(&mut prepared)?;
+    let route = relay.diagnostics().route;
+    info!(
+        instance_id,
+        ?route,
+        "Starting Docker stream through the in-app relay"
+    );
+    present_embedded_stream(
+        app,
+        context.inner(),
+        moonlight.inner(),
+        &host_id,
+        app_id,
+        prepared,
+        true,
+    )
+    .await?;
+    if !matches!(
+        moonlight
+            .runtime
+            .get_state()
+            .await
+            .map_err(moonlight_frontend_error)?,
+        SessionState::Idle
+    ) {
+        *relay_owner = Some(relay);
+    }
+    Ok("embedded".to_string())
 }
 
 pub(super) async fn start_launch_pc_for_instance(
@@ -3095,6 +3254,11 @@ pub async fn get_rented_instances(
                         &host_id,
                         state.moonlight_preferences.showperfoverlay != 0,
                     ),
+                execution_backend: instance.execution_backend(),
+                docker_test_enabled: cfg!(all(
+                    debug_assertions,
+                    any(target_os = "ios", target_os = "android")
+                )),
                 instance_id: instance.id,
                 provider_instance_id: Some(instance.id.to_string()),
                 machine_id: instance.machine_id.clone(),
@@ -4705,7 +4869,16 @@ async fn teardown_local_instance_session(
     }
 
     let active_instance_id = context.load_state().await.instance.instance_id;
-    if active_instance_id != Some(instance_id) {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let docker_active = moonlight
+        .docker_relay
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|relay| relay.instance_id == instance_id);
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let docker_active = false;
+    if active_instance_id != Some(instance_id) && !docker_active {
         return;
     }
 
@@ -5735,6 +5908,7 @@ pub async fn moonlight_start_stream(
             input.app_id,
             &prepared,
             true,
+            false,
         )
         .await
     }

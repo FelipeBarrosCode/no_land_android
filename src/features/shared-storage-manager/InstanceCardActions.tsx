@@ -50,7 +50,7 @@ export function InstanceCardActions({
       <div className="grid grid-cols-2 gap-2">
         <Button
           className="w-full"
-          disabled={actionDisabled}
+          disabled={actionDisabled || (instance.executionBackend === "docker" && !instance.dockerTestEnabled)}
           loading={loadingKey === "provisioning.flow"}
           loadingText={t("instance.launching")}
           onClick={() => onProvisioning(instance.instanceId)}
@@ -62,7 +62,7 @@ export function InstanceCardActions({
         <Button
           variant="secondary"
           className="w-full"
-          disabled={actionDisabled}
+          disabled={actionDisabled || (instance.executionBackend === "docker" && !instance.dockerTestEnabled)}
           onClick={() => onOpenLaunchLibrary(instance.instanceId)}
         >
           <SpriteIcon icon="play" />

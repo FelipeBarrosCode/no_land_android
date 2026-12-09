@@ -566,6 +566,8 @@ export interface MoonlightHostLatencyPreferencesResponse {
 }
 
 export interface RentedInstanceSummary {
+  executionBackend?: "kvm" | "docker" | null;
+  dockerTestEnabled?: boolean;
   performanceOverlayEnabled: boolean;
   instanceId: number;
   providerInstanceId?: string | null;

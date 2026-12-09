@@ -57,14 +57,16 @@ impl ClientSession {
         let mut endpoint = Endpoint::client(bind.parse()?)?;
         endpoint.set_default_client_config(client_config(self.identity, self.peer_issuer)?);
         let connection = endpoint.connect(self.remote, SERVER_NAME)?;
-        tokio::select! {
+        let result = tokio::select! {
             result = run_desktop_with_diagnostics(connection, &self.peer_leaf, self.moonlight_loopback, diagnostics.clone()) => result,
             _ = &mut closed => Ok(()),
             _ = sleep(self.lifetime) => {
                 diagnostics.finish(Some(DockerRelayFailure::LifetimeExpired));
-                anyhow::bail!("QUIC session expired");
+                Err(anyhow::anyhow!("QUIC session expired"))
             }
-        }
+        };
+        endpoint.close(0u32.into(), b"relay lease ended");
+        result
     }
 
     pub async fn run_through_turn(
@@ -115,7 +117,7 @@ impl ClientSession {
             let (mut endpoint, proxy) = docker_turn::quic_endpoint().await?;
             endpoint.set_default_client_config(desktop_client_config(self.identity, self.peer_issuer, true)?);
             let connection = endpoint.connect(proxy.local_addr()?, SERVER_NAME)?;
-            tokio::select! {
+            let result = tokio::select! {
                 result = run_desktop_with_diagnostics(connection, &self.peer_leaf, self.moonlight_loopback, diagnostics.clone()) => {
                     if result.is_err() && diagnostics.snapshot().state == DockerRelayState::Starting {
                         diagnostics.finish(Some(DockerRelayFailure::QuicSetupFailed));
@@ -128,10 +130,12 @@ impl ClientSession {
                 },
                 _ = sleep(deadline.saturating_duration_since(tokio::time::Instant::now())) => {
                     diagnostics.finish(Some(DockerRelayFailure::LifetimeExpired));
-                    anyhow::bail!("TURN session or credentials expired");
+                    Err(anyhow::anyhow!("TURN session or credentials expired"))
                 },
                 _ = &mut closed => Ok(()),
-            }
+            };
+            endpoint.close(0u32.into(), b"relay lease ended");
+            result
         }.await;
         let _ = timeout(Duration::from_secs(1), relay.close()).await;
         let _ = timeout(Duration::from_secs(1), client.close()).await;
