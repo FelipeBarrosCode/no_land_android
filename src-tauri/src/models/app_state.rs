@@ -725,6 +725,9 @@ pub struct RemoteDisplayState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvisionedServerState {
+    #[serde(default)]
+    pub execution_backend:
+        Option<noland_network_contracts::runtime_qualification::ExecutionBackend>,
     pub instance_id: u64,
     #[serde(default)]
     pub provider_instance_id: Option<String>,
@@ -815,6 +818,7 @@ pub struct ProvisionedServerSteps {
 impl ProvisionedServerState {
     pub fn new(instance_id: u64) -> Self {
         Self {
+            execution_backend: None,
             instance_id,
             provider_instance_id: Some(instance_id.to_string()),
             provider_offer_id: None,

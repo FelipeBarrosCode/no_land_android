@@ -1,3 +1,4 @@
+import { useAppStore } from "../../store/appStore";
 import { translate } from "../../lib/i18n";
 import { useEffect, useMemo, useState } from "react";
 import { BlockingLoaderOverlay, type BlockingActionState } from "../../components/ui/BlockingLoaderOverlay";
@@ -50,6 +51,9 @@ export function SharedStorageExportModal({
   onConfirmExport,
   onRefreshIndexing
 }: Props) {
+  const docker = useAppStore(state => state.rentedInstances.some(
+    instance => instance.instanceId === instanceId && instance.executionBackend === "docker",
+  ));
   const browse = useStorageBrowse(open, instanceId, "remote_pc");
   const entries = browse.entries;
   const [loading, setLoading] = useState(false);
@@ -136,11 +140,11 @@ export function SharedStorageExportModal({
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <StorageDeleteAction instanceId={instanceId} target="remote_pc" selectedPaths={selectedPaths}
+            {!docker && <StorageDeleteAction instanceId={instanceId} target="remote_pc" selectedPaths={selectedPaths}
               disabled={busy || loading || browse.preparingHelper || browse.refreshing || browse.snapshot?.freshness !== "fresh" || !!browse.error} onBusyChange={setLoading} onDeleted={async () => {
                 browse.reload();
                 setSelectedPaths([]);
-              }} />
+              }} />}
             {onRefreshIndexing && (
               <Button
                 variant="ghost"

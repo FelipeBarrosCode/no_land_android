@@ -215,18 +215,53 @@ pub async fn renew_while_running(
     active: &ActiveSharedStorageProfile,
     session: &EphemeralRcloneSession,
 ) -> AppResult<()> {
+    renew_with(Transport::Vm(remote.clone()), active, &session.operation_id).await
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(super) async fn renew_docker_while_running(
+    agent: &super::docker_upload::Agent,
+    active: &ActiveSharedStorageProfile,
+    session: &serde_json::Value,
+) -> AppResult<()> {
+    let operation = session["operation_id"]
+        .as_str()
+        .ok_or_else(|| AppError::State("Storage session operation ID missing".into()))?;
+    renew_with(Transport::Docker(agent.clone()), active, operation).await
+}
+
+enum Transport {
+    Vm(RemoteExec),
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    Docker(super::docker_upload::Agent),
+}
+
+impl Transport {
+    async fn call(&self, method: &str, params: serde_json::Value) -> AppResult<serde_json::Value> {
+        match self {
+            Self::Vm(remote) => call_agent_raw(remote, method, params).await,
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            Self::Docker(agent) => agent.call(method, params).await,
+        }
+    }
+}
+
+async fn renew_with(
+    transport: Transport,
+    active: &ActiveSharedStorageProfile,
+    operation: &str,
+) -> AppResult<()> {
     if active.profile.provider != StorageProvider::FastStore {
         return Ok(());
     }
-    let health = call_agent_raw(remote, "GetHealth", serde_json::json!({})).await?;
+    let health = transport.call("GetHealth", serde_json::json!({})).await?;
     if health["storage_session_renewal_supported"] != true {
         return Err(AppError::State(
             "Update this rental's storage helper before using FastStore.".into(),
         ));
     }
     let mut active = active.clone();
-    let remote = remote.clone();
-    let operation = session.operation_id.clone();
+    let operation = operation.to_owned();
     tokio::spawn(async move {
         let mut observed = false;
         let mut misses = 0;
@@ -248,12 +283,12 @@ pub async fn renew_while_running(
             ) else {
                 break;
             };
-            let result = call_agent_raw(
-                &remote,
-                "RenewStorageSession",
-                serde_json::json!({ "session": session }),
-            )
-            .await;
+            let result = transport
+                .call(
+                    "RenewStorageSession",
+                    serde_json::json!({ "session": session }),
+                )
+                .await;
             if let Ok(result) = result {
                 if result["renewed"].as_u64().is_some_and(|count| count > 0) {
                     observed = true;

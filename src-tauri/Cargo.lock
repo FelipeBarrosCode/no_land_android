@@ -3570,6 +3570,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bindgen",
+ "blake3",
  "cc",
  "chrono",
  "cmake",

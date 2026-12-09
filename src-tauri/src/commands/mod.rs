@@ -2593,6 +2593,18 @@ pub async fn resume_provisioning_existing_instance(
             )
             .await?;
             relay.stop().await;
+            context.update_state(|state| {
+                if state.credentials.vast_api_key != snapshot.credentials.vast_api_key {
+                    return;
+                }
+                if !state.provisioned_servers.iter().any(|server| server.instance_id == instance_id) {
+                    state.provisioned_servers.push(crate::models::app_state::ProvisionedServerState::new(instance_id));
+                }
+                if let Some(server) = state.provisioned_servers.iter_mut().find(|server| server.instance_id == instance_id) {
+                    server.execution_backend = Some(noland_network_contracts::runtime_qualification::ExecutionBackend::Docker);
+                }
+            }).await?;
+            docker_play::check_account(context.inner(), &snapshot).await?;
             return Ok("docker_ready".into());
         }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]

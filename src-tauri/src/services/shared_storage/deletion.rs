@@ -12,6 +12,36 @@ use crate::services::{
 use serde_json::{json, Value};
 use std::time::Duration;
 
+enum DeletionAgent<'a> {
+    Vm(&'a RemoteExec),
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    Docker(super::docker_upload::Agent),
+}
+
+impl DeletionAgent<'_> {
+    async fn call(&self, method: &str, params: Value) -> AppResult<Value> {
+        match self {
+            Self::Vm(remote) => call_agent_raw(remote, method, params).await,
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            Self::Docker(agent) => agent.call(method, params).await,
+        }
+    }
+
+    fn submission_error(&self, error: AppError) -> SubmissionAttemptError {
+        if let AppError::Provisioning(message) = error {
+            let is_docker = match self {
+                Self::Vm(_) => false,
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                Self::Docker(_) => true,
+            };
+            if is_docker || message.starts_with("state-agent StartDeletion:") {
+                return SubmissionAttemptError::Rejected(message);
+            }
+        }
+        SubmissionAttemptError::Unavailable
+    }
+}
+
 impl SharedStorageManager {
     pub async fn deletion_request(
         context: &AppContext,
@@ -40,7 +70,28 @@ impl SharedStorageManager {
             selected_paths,
             plan_id,
             params,
-            remote,
+            DeletionAgent::Vm(remote),
+        )
+        .await
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) async fn docker_cloud_deletion(
+        context: &AppContext,
+        rental: u64,
+        selected_paths: Option<&[String]>,
+        plan_id: Option<&str>,
+    ) -> AppResult<Value> {
+        let agent = super::docker_upload::Agent::connect(context, rental).await?;
+        let mut params = super::docker_upload::deletion_params(context, &agent).await?;
+        params["target"] = json!("cloud");
+        deletion_request(
+            context,
+            rental,
+            selected_paths,
+            plan_id,
+            params,
+            DeletionAgent::Docker(agent),
         )
         .await
     }
@@ -52,11 +103,12 @@ async fn deletion_request(
     selected_paths: Option<&[String]>,
     plan_id: Option<&str>,
     mut params: Value,
-    remote: &RemoteExec,
+    agent: DeletionAgent<'_>,
 ) -> AppResult<Value> {
+    let agent = &agent;
     let Some(id) = plan_id else {
         params["selected_paths"] = json!(selected_paths.unwrap_or_default());
-        return call_agent_raw(remote, "PrepareDeletion", params).await;
+        return agent.call("PrepareDeletion", params).await;
     };
     uuid::Uuid::parse_str(id)
         .map_err(|_| AppError::InvalidInput("Invalid deletion preview".into()))?;
@@ -78,16 +130,10 @@ async fn deletion_request(
         |_| {
             let params = params.clone();
             async move {
-                call_agent_raw(remote, "StartDeletion", params)
+                agent
+                    .call("StartDeletion", params)
                     .await
-                    .map_err(|error| match error {
-                        AppError::Provisioning(message)
-                            if message.starts_with("state-agent StartDeletion:") =>
-                        {
-                            SubmissionAttemptError::Rejected(message)
-                        }
-                        _ => SubmissionAttemptError::Unavailable,
-                    })
+                    .map_err(|error| agent.submission_error(error))
             }
         },
         |status| emit_operation_progress(context, instance_id, "delete", id, status),
@@ -112,12 +158,12 @@ async fn deletion_request(
         Duration::from_secs(2 * 60 * 60),
         submission.status,
         |operation| async move {
-            call_agent_raw(
-                remote,
-                "GetOperationStatus",
-                json!({"operation_id": operation, "projection":"progress"}),
-            )
-            .await
+            agent
+                .call(
+                    "GetOperationStatus",
+                    json!({"operation_id": operation, "projection":"progress"}),
+                )
+                .await
         },
     )
     .await
