@@ -56,13 +56,70 @@ impl StateDb {
     /// previous_path)` is the pending-event coalescing key. Once processed, a
     /// later event may create a new row because it represents new work.
     pub fn append_app_mutation(&self, mutation: &AppMutationRecord) -> Result<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        let inserted = Self::append_mutation(&tx, mutation)?;
+        tx.commit().map_err(db_err)?;
+        Ok(inserted)
+    }
+
+    /// Record one Docker watcher flush atomically, including dirty paths.
+    pub fn record_docker_mutations(
+        &self,
+        app_id: &AppId,
+        mutations: &[AppMutationRecord],
+    ) -> Result<()> {
+        if mutations.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        {
+            let mut ensure_path = tx.prepare(
+                "INSERT INTO paths (canonical_path) VALUES (?1) ON CONFLICT(canonical_path) DO NOTHING",
+            ).map_err(db_err)?;
+            let mut dirty_path = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO dirty_paths (app_id, path_id)
+                 SELECT ?1, path_id FROM paths WHERE canonical_path=?2",
+                )
+                .map_err(db_err)?;
+            let mut new_paths = false;
+            for mutation in mutations {
+                if &mutation.app_id != app_id {
+                    return Err(StateError::Invalid(
+                        "Docker mutation belongs to another app".into(),
+                    ));
+                }
+                if Self::append_mutation(&tx, mutation)? {
+                    ensure_path.execute([&mutation.path]).map_err(db_err)?;
+                    dirty_path
+                        .execute(params![app_id.as_str(), mutation.path])
+                        .map_err(db_err)?;
+                    new_paths = true;
+                }
+            }
+            if new_paths {
+                tx.execute(
+                    "INSERT INTO dirty_apps (app_id, first_dirty_at, last_dirty_at, requires_reconciliation)
+                     VALUES (?1,?2,?2,0)
+                     ON CONFLICT(app_id) DO UPDATE SET last_dirty_at=excluded.last_dirty_at",
+                    params![app_id.as_str(), Utc::now().timestamp()],
+                ).map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    fn append_mutation(
+        tx: &rusqlite::Transaction<'_>,
+        mutation: &AppMutationRecord,
+    ) -> Result<bool> {
         let provenance_json = mutation
             .provenance
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(db_err)?;
         let existing_id: Option<String> = tx
             .query_row(
                 r#"SELECT mutation_id FROM app_mutation_journal
@@ -81,7 +138,7 @@ impl StateDb {
             .map_err(db_err)?;
 
         if let Some(mutation_id) = existing_id {
-            bump_capture_generation(&tx, &mutation.app_id)?;
+            bump_capture_generation(tx, &mutation.app_id)?;
             tx.execute(
                 r#"UPDATE app_mutation_journal
                    SET observed_at_ms=MAX(observed_at_ms + 1, ?2), session_id=?3, provenance_json=?4
@@ -94,7 +151,6 @@ impl StateDb {
                 ],
             )
             .map_err(db_err)?;
-            tx.commit().map_err(db_err)?;
             return Ok(false);
         }
 
@@ -119,9 +175,8 @@ impl StateDb {
         .map_err(db_err)?;
         let inserted = tx.changes() != 0;
         if inserted {
-            bump_capture_generation(&tx, &mutation.app_id)?;
+            bump_capture_generation(tx, &mutation.app_id)?;
         }
-        tx.commit().map_err(db_err)?;
         Ok(inserted)
     }
 
@@ -135,6 +190,28 @@ impl StateDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        self.read_pending_app_mutations(app_id, bounded_limit(limit))
+    }
+
+    pub fn pending_app_mutation_batch(
+        &self,
+        app_id: &AppId,
+        limit: usize,
+    ) -> Result<(Vec<AppMutationRecord>, bool)> {
+        let limit = bounded_limit(limit);
+        let mut rows = self.read_pending_app_mutations(app_id, limit + 1)?;
+        let overflow = rows.len() > limit as usize;
+        if overflow {
+            rows.pop();
+        }
+        Ok((rows, overflow))
+    }
+
+    fn read_pending_app_mutations(
+        &self,
+        app_id: &AppId,
+        limit: i64,
+    ) -> Result<Vec<AppMutationRecord>> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
@@ -146,10 +223,7 @@ impl StateDb {
             )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map(
-                params![app_id.as_str(), bounded_limit(limit)],
-                row_to_app_mutation,
-            )
+            .query_map(params![app_id.as_str(), limit], row_to_app_mutation)
             .map_err(db_err)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)?;
@@ -216,7 +290,7 @@ impl StateDb {
             tx.execute("UPDATE app_mutation_journal SET processed_at_ms=?3 WHERE mutation_id=?1 AND observed_at_ms=?2 AND processed_at_ms IS NULL",
                 params![mutation.mutation_id.to_string(), mutation.observed_at.timestamp_millis(), Utc::now().timestamp_millis()]).map_err(db_err)?;
         }
-        let pending: i64 = tx.query_row("SELECT COUNT(*) FROM app_mutation_journal WHERE app_id=?1 AND processed_at_ms IS NULL", [app_id.as_str()], |row| row.get(0)).map_err(db_err)?;
+        let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM app_mutation_journal WHERE app_id=?1 AND processed_at_ms IS NULL)", [app_id.as_str()], |row| row.get(0)).map_err(db_err)?;
         let generation: i64 = tx
             .query_row(
                 "SELECT generation FROM capture_generations WHERE app_id=?1",
@@ -233,7 +307,7 @@ impl StateDb {
             )
             .map_err(db_err)?;
         }
-        if pending == 0 && generation == captured_generation {
+        if !pending && generation == captured_generation {
             tx.execute("DELETE FROM dirty_roots WHERE app_id=?1", [app_id.as_str()])
                 .map_err(db_err)?;
             tx.execute("DELETE FROM dirty_paths WHERE app_id=?1", [app_id.as_str()])
@@ -350,9 +424,8 @@ impl StateDb {
         self.reconcile_file_states(states, false)
     }
 
-    /// Retain verified identity only when observation is continuous. Read/merge/write
-    /// share one transaction so a concurrently dirtied index cannot be overwritten
-    /// using an earlier snapshot of its trust state.
+    /// Retain verified identity only when observation is continuous. Merge in
+    /// the upsert so reconciliation doesn't need a separate lookup per file.
     pub fn reconcile_file_states(
         &self,
         states: &[FileStateRecord],
@@ -379,54 +452,28 @@ impl StateDb {
                            inode=excluded.inode,
                            mount_id=excluded.mount_id,
                            mode=excluded.mode,
-                           content_hash=excluded.content_hash,
-                           trust_state=excluded.trust_state,
-                           last_seen_at_ms=excluded.last_seen_at_ms,
-                           last_hashed_at_ms=excluded.last_hashed_at_ms"#,
-                )
-                .map_err(db_err)?;
-            let mut previous = tx
-                .prepare(
-                    "SELECT content_hash, last_hashed_at_ms FROM file_state_index
-                 WHERE app_id=?1 AND logical_root=?2 AND relative_path=?3
-                   AND trust_state='TRUSTED' AND content_hash IS NOT NULL
-                   AND size=?4 AND mtime_ns=?5 AND inode IS ?6 AND mount_id IS ?7
-                   AND file_type=?8 AND mode IS ?9",
+                            last_seen_at_ms=excluded.last_seen_at_ms,
+                            (content_hash, trust_state, last_hashed_at_ms) = (
+                                SELECT
+                                    CASE WHEN retain THEN file_state_index.content_hash ELSE excluded.content_hash END,
+                                    CASE WHEN retain THEN file_state_index.trust_state ELSE excluded.trust_state END,
+                                    CASE WHEN retain THEN file_state_index.last_hashed_at_ms ELSE excluded.last_hashed_at_ms END
+                                FROM (SELECT ?15
+                                    AND file_state_index.trust_state='TRUSTED'
+                                    AND file_state_index.content_hash IS NOT NULL
+                                    AND file_state_index.size=excluded.size
+                                    AND file_state_index.mtime_ns=excluded.mtime_ns
+                                    AND file_state_index.inode IS excluded.inode
+                                    AND file_state_index.mount_id IS excluded.mount_id
+                                    AND file_state_index.file_type=excluded.file_type
+                                    AND file_state_index.mode IS excluded.mode AS retain)
+                            )"#,
                 )
                 .map_err(db_err)?;
             for state in states {
                 let size = to_i64(state.size, "file size")?;
                 let inode = opt_u64_to_i64(state.inode, "inode")?;
                 let mount_id = opt_u64_to_i64(state.mount_id, "mount id")?;
-                let retained: Option<(String, Option<i64>)> = if preserve_trusted {
-                    previous
-                        .query_row(
-                            params![
-                                state.app_id.as_str(),
-                                state.logical_root,
-                                state.relative_path,
-                                size,
-                                state.mtime_ns,
-                                inode,
-                                mount_id,
-                                state.file_type.as_str(),
-                                state.mode.map(i64::from),
-                            ],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )
-                        .optional()
-                        .map_err(db_err)?
-                } else {
-                    None
-                };
-                let (hash, trust, hashed_at) = match &retained {
-                    Some((hash, at)) => (Some(hash.as_str()), FileStateTrust::Trusted, *at),
-                    None => (
-                        state.content_hash.as_deref(),
-                        state.trust,
-                        state.last_hashed_at.map(|at| at.timestamp_millis()),
-                    ),
-                };
                 stmt.execute(params![
                     state.app_id.as_str(),
                     state.logical_root,
@@ -438,10 +485,11 @@ impl StateDb {
                     inode,
                     mount_id,
                     state.mode.map(i64::from),
-                    hash,
-                    trust.as_str(),
+                    state.content_hash.as_deref(),
+                    state.trust.as_str(),
                     state.last_seen_at.timestamp_millis(),
-                    hashed_at,
+                    state.last_hashed_at.map(|at| at.timestamp_millis()),
+                    preserve_trusted,
                 ])
                 .map_err(db_err)?;
             }
@@ -1297,11 +1345,14 @@ impl StateDb {
                    FROM operations ORDER BY updated_at DESC, created_at DESC LIMIT ?1"#,
             )
             .map_err(db_err)?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(params![bounded_limit(limit)], row_to_operation_record)
             .map_err(db_err)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)?;
+        for operation in &mut rows {
+            self.restore_telemetry_details(operation);
+        }
         Ok(rows)
     }
 
@@ -1322,7 +1373,7 @@ impl StateDb {
                    ORDER BY updated_at DESC, created_at DESC LIMIT ?2"#,
             )
             .map_err(db_err)?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(
                 params![app_id.as_str(), bounded_limit(limit)],
                 row_to_operation_record,
@@ -1330,6 +1381,9 @@ impl StateDb {
             .map_err(db_err)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)?;
+        for operation in &mut rows {
+            self.restore_telemetry_details(operation);
+        }
         Ok(rows)
     }
 
@@ -1339,6 +1393,16 @@ impl StateDb {
         operation_id: Uuid,
         progress: Option<&OperationProgress>,
     ) -> Result<()> {
+        {
+            let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = telemetry.get_mut(&operation_id) {
+                if let Some(progress) = progress {
+                    entry.log_progress(operation_id, progress);
+                }
+                entry.progress = progress.cloned();
+                return Ok(());
+            }
+        }
         let progress_json = progress.map(serde_json::to_string).transpose()?;
         self.lock()?
             .execute(
@@ -1358,6 +1422,9 @@ impl StateDb {
     }
 
     pub fn get_operation_progress(&self, operation_id: Uuid) -> Result<Option<OperationProgress>> {
+        if let Some(progress) = self.memory_progress(operation_id) {
+            return Ok(progress);
+        }
         let json: Option<String> = self
             .lock()?
             .query_row(
@@ -1379,6 +1446,13 @@ impl StateDb {
         operation_id: Uuid,
         metrics: &OperationMetrics,
     ) -> Result<()> {
+        {
+            let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = telemetry.get_mut(&operation_id) {
+                entry.metrics = Some(metrics.clone());
+                return Ok(());
+            }
+        }
         self.lock()?
             .execute(
                 r#"INSERT INTO operation_runtime (operation_id, progress_json, metrics_json, updated_at_ms)
@@ -1397,6 +1471,12 @@ impl StateDb {
     }
 
     pub fn get_operation_metrics(&self, operation_id: Uuid) -> Result<Option<OperationMetrics>> {
+        {
+            let telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = telemetry.get(&operation_id) {
+                return Ok(entry.metrics.clone());
+            }
+        }
         let json: Option<String> = self
             .lock()?
             .query_row(

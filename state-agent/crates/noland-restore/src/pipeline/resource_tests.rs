@@ -32,7 +32,47 @@ fn assert_shared_admission(
             + options.max_parallel_packs as u64 * DECODER_WORKING_BYTES
             + options.reconstruction_workers as u64 * VERIFIER_WORKING_BYTES
             + options.buffered_chunks as u64 * FASTCDC_MAX
+            + options.durability_memory_bytes()
     );
+}
+
+#[test]
+fn automatic_restore_reserves_durability_capacity_without_exceeding_shared_limits() {
+    let host = resources(11, Some(64 * PACK_MAX), false);
+    let tuning = TransferTuning {
+        max_parallel_downloads: 11,
+        ..TransferTuning::default()
+    };
+    let options = PipelineOptions::for_transfer_tuning(host, TransferWorkload::Throughput, &tuning);
+    let expected = (5, 5);
+    assert_eq!(
+        options.durability_workers(),
+        if cfg!(target_os = "linux") { 7 } else { 0 }
+    );
+    assert_eq!(
+        (options.max_parallel_packs, options.reconstruction_workers),
+        expected
+    );
+    assert_shared_admission(options, host, TransferWorkload::Throughput);
+    // The final resource/provider probe must preserve the chosen allocation.
+    let readmitted = options.admit(host, true);
+    assert_eq!(
+        (
+            readmitted.max_parallel_packs,
+            readmitted.reconstruction_workers
+        ),
+        expected
+    );
+    let limited = PipelineOptions::for_transfer_tuning(
+        host,
+        TransferWorkload::Throughput,
+        &TransferTuning {
+            max_parallel_downloads: 1,
+            ..tuning
+        },
+    );
+    assert_eq!(limited.max_parallel_packs, 1);
+    assert_shared_admission(limited, host, TransferWorkload::Throughput);
 }
 
 #[test]
@@ -386,6 +426,36 @@ fn final_admission_retains_workload_when_io_pressure_arrives_after_planning() {
 }
 
 #[test]
+fn pressured_restore_keeps_the_default_worker_split_for_streaming_and_staged_packs() {
+    let host = resources(23, Some(24 * 1024 * 1024 * 1024), false);
+    let pressured = WorkerResources {
+        io_pressure: true,
+        ..host
+    };
+    let tuning = TransferTuning {
+        max_parallel_downloads: 16,
+        ..TransferTuning::default()
+    };
+    let requested =
+        PipelineOptions::for_transfer_tuning(host, TransferWorkload::Throughput, &tuning);
+    let provider =
+        CeilingProvider::new(LocalStorage::new("unused-pressured-restore"), Some(tuning));
+
+    let (streaming, io) = requested
+        .resolve(pressured, &StreamingCeiling(&provider))
+        .unwrap();
+    assert_eq!(io.cpu_worker_budget, 12);
+    assert_eq!(streaming.max_parallel_packs, 6);
+    assert_eq!(streaming.reconstruction_workers, 5);
+    assert_shared_admission(streaming, pressured, TransferWorkload::Throughput);
+
+    let (staged, _) = requested.resolve(pressured, &provider).unwrap();
+    assert_eq!(staged.max_parallel_packs, 6);
+    assert_eq!(staged.reconstruction_workers, 5);
+    assert_shared_admission(staged, pressured, TransferWorkload::Throughput);
+}
+
+#[test]
 fn thirty_cpu_active_gameplay_uses_full_cpu_budget_but_keeps_provider_and_requested_caps() {
     let host = resources(30, Some(20 * 1024 * 1024 * 1024), false);
     assert_eq!(host.cpu_workers(TransferWorkload::GameplaySafe, 1), 8);
@@ -425,7 +495,11 @@ fn thirty_cpu_active_gameplay_uses_full_cpu_budget_but_keeps_provider_and_reques
             assert!(effective.reconstruction_workers <= raw.reconstruction_workers);
             assert!(effective.buffered_chunks <= raw.buffered_chunks);
             assert!(effective.max_inflight_pack_bytes <= raw.max_inflight_pack_bytes);
-            assert!(effective.max_parallel_packs > 4);
+            assert_eq!(
+                effective.max_parallel_packs + effective.reconstruction_workers + 1,
+                io.cpu_worker_budget as usize,
+                "active restore must use its admitted budget, regardless of the pool split"
+            );
             assert_shared_admission(effective, host, TransferWorkload::Throughput);
 
             let frozen = PipelineOptions {
@@ -780,9 +854,14 @@ fn production_constructor_only_spawns_verifiers_for_eligible_nonidentical_files(
             &mut transaction,
             effective.reconstruction_workers,
             io,
-            |workers| {
+            |workers, sync_workers| {
                 constructed.store(workers, Ordering::Release);
-                VerificationPool::new(workers)
+                assert_eq!(sync_workers, count - identical);
+                if sync_workers == 0 {
+                    VerificationPool::new(workers)
+                } else {
+                    VerificationPool::new_staged(workers, sync_workers)
+                }
             },
             |_| Ok(()),
         )
@@ -795,6 +874,10 @@ fn production_constructor_only_spawns_verifiers_for_eligible_nonidentical_files(
         }
         let report = pipeline.finish().unwrap();
         assert_eq!(report.io.verification_pool_workers, expected_pool as u64);
+        assert_eq!(
+            report.io.durability_pool_workers,
+            (count - identical) as u64
+        );
         assert_eq!(report.io.file_syncs, (count - identical) as u64);
         assert_eq!(report.restore.reused_entries, identical);
         assert_eq!(report.restore.published_entries, count - identical);

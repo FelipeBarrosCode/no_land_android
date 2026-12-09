@@ -40,13 +40,16 @@ pub use noland_rclone_adapter::{
 };
 pub use rclone::upload::UploadTransferDiagnostics;
 pub use rclone::{
-    shred_all_ephemeral_sessions, shred_ephemeral_session, write_ephemeral_session,
-    write_guarded_ephemeral_session, EphemeralSessionGuard, RcloneCommandBuilder, RcloneStorage,
+    renew_ephemeral_session, shred_all_ephemeral_sessions, shred_ephemeral_session,
+    write_ephemeral_session, write_guarded_ephemeral_session, EphemeralSessionGuard,
+    RcloneCommandBuilder, RcloneStorage,
 };
 pub use reclamation::{
     converge_application, execute_full_deletion, execute_full_deletion_observed,
-    load_full_deletion, pending_deletions, prepare_full_deletion, prepare_full_deletion_selected,
-    retired_pack_ids, DeletionObserver, DeletionProgress, FullDeletionPlan, PrevalidatedDeletion,
+    load_full_deletion, pending_deletions, prepare_application_deletion, prepare_full_deletion,
+    prepare_full_deletion_selected, retired_pack_ids, BackupRetention, DeletionCommandMetrics,
+    DeletionObserver, DeletionPhaseMetrics, DeletionProgress, FullDeletionPlan,
+    PrevalidatedDeletion,
 };
 pub use rolling::{RollingUploadWindow, UploadReservation};
 pub use stream::StreamTransferDiagnostics;
@@ -421,6 +424,10 @@ pub trait SharedStorageProvider: Send + Sync {
 
     fn operation_metrics(&self) -> StorageOperationMetrics {
         StorageOperationMetrics::default()
+    }
+
+    fn deletion_command_metrics(&self) -> DeletionCommandMetrics {
+        DeletionCommandMetrics::default()
     }
 
     /// Separate from the stable operation-metrics struct so existing exhaustive

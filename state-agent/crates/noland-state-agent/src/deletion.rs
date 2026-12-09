@@ -171,6 +171,11 @@ pub(crate) fn prepare_local(agent: &StateAgent, params: &Value) -> Result<Deleti
             .iter()
             .find(|app| app.app_id.as_str() == id)
             .ok_or_else(|| StateError::NotFound(id.into()))?;
+        if crate::hosted::is_hosted(&app.app_id) {
+            return Err(StateError::Invalid(
+                "Remove managed Dolphin titles from their library; Shared Storage local deletion does not manage their files".into(),
+            ));
+        }
         apps.insert(app.app_id.clone());
         names.push(app.display_name.clone());
     }
@@ -191,6 +196,10 @@ pub(crate) fn prepare_local(agent: &StateAgent, params: &Value) -> Result<Deleti
             .collect::<Vec<_>>();
         for (record, association) in agent.db.associations_for_app(app)? {
             let path = PathBuf::from(&record.canonical_path);
+            if crate::hosted::is_managed_path(agent, &path) {
+                skipped += 1;
+                continue;
+            }
             if !seen.insert(path.clone()) {
                 continue;
             }
@@ -273,25 +282,41 @@ pub(crate) async fn prepare_cloud(
     owner: &str,
 ) -> Result<DeletionPlan> {
     let mut selected = Vec::new();
+    let mut apps = BTreeSet::new();
     for path in selections(params)? {
+        if let Some(app) = path.strip_prefix("/catalog/").filter(|v| !v.contains('/')) {
+            if app.is_empty() || matches!(app, "." | ".." | "*") {
+                return Err(StateError::Invalid("invalid cloud application ID".into()));
+            }
+            apps.insert(AppId(app.into()));
+            continue;
+        }
         let parts = path
             .strip_prefix("/catalog/")
             .or_else(|| path.strip_prefix("/retained-backups/"))
             .unwrap_or("")
             .split('/')
             .collect::<Vec<_>>();
-        if parts.len() != 2 {
+        if parts.len() != 2 || parts[0].is_empty() {
             return Err(StateError::Invalid(
-                "select individual cloud backups for deletion".into(),
+                "select cloud applications or exact backup IDs for deletion".into(),
             ));
         }
         let id = Uuid::parse_str(parts[1])
             .map_err(|_| StateError::Invalid("invalid backup ID".into()))?;
         selected.push((AppId(parts[0].into()), id));
     }
-    let full =
+    let full = if apps.is_empty() {
         noland_storage::prepare_full_deletion_selected(provider, master, &selected, id, owner)
-            .await?;
+            .await?
+    } else {
+        if !selected.is_empty() {
+            return Err(StateError::Invalid(
+                "select applications separately from individual backup IDs".into(),
+            ));
+        }
+        noland_storage::prepare_application_deletion(provider, master, &apps, id, owner).await?
+    };
     Ok(DeletionPlan::from_full(full, binding))
 }
 
@@ -302,7 +327,7 @@ impl DeletionPlan {
             "names":full.targets.iter().map(|t|t.name.clone()).collect::<Vec<_>>(),
             "items":full.targets.len(),"bytes":full.logical_bytes(),"physicalBytes":full.physical_bytes(),
             "packCount":full.packs.len(),"dependentBundles":full.targets.len().saturating_sub(full.requested_count),
-            "skipped":0,"retainsSharedPacks":false,"samplePaths":[],"fullDeletion":true});
+            "skipped":0,"retainsSharedPacks":full.retains_shared_packs,"samplePaths":[],"fullDeletion":true});
         Self {
             id,
             target: "cloud".into(),
@@ -344,7 +369,11 @@ impl DeletionPlan {
         progress.total_units = Some(total as u64);
         progress.unit = Some("items".into());
         progress.detail_json = self.preview.clone();
-        agent.db.set_operation_progress(self.id, Some(&progress))?;
+        if self.cloud.is_none() {
+            *agent.local_deletion_progress.lock() = Some((self.id, progress.clone()));
+        } else {
+            agent.db.set_operation_progress(self.id, Some(&progress))?;
+        }
         for leaf in &self.local {
             if progress.completed_units % 128 == 0 {
                 ensure_apps_stopped(agent, &self.apps)?;
@@ -352,7 +381,10 @@ impl DeletionPlan {
             let source = self.check_leaf(agent, leaf)?;
             source.delete_leaf(&leaf.metadata)?;
             progress.completed_units += 1;
-            agent.db.set_operation_progress(self.id, Some(&progress))?;
+            if let Some((_, live)) = agent.local_deletion_progress.lock().as_mut() {
+                live.completed_units = progress.completed_units;
+                live.updated_at = chrono::Utc::now();
+            }
             tokio::task::yield_now().await;
         }
         if let Some(full) = &self.cloud {
@@ -470,6 +502,7 @@ mod tests {
             validated_packs: 0,
             completed_objects: 0,
             total_objects: 4,
+            verified_objects: 0,
             completed_packs: 0,
             total_packs: 2,
             verified_absent_bytes: 0,
@@ -478,6 +511,7 @@ mod tests {
             elapsed_ms: 0,
             concurrency: 4,
             storage_metrics: Default::default(),
+            phases: Vec::new(),
         };
         observer.progress(&sample).unwrap();
         sample.validated_packs = 1;
@@ -514,6 +548,11 @@ mod tests {
         sample.completed_objects = 4;
         sample.completed_packs = 2;
         sample.verified_absent_bytes = 30;
+        sample.phases.push(noland_storage::DeletionPhaseMetrics {
+            phase: "validating".into(),
+            elapsed_ms: 123,
+            ..Default::default()
+        });
         observer.progress(&sample).unwrap();
         assert_eq!(
             agent
@@ -524,6 +563,23 @@ mod tests {
                 .detail_json["deletion"]["verified_absent_bytes"],
             30,
             "phase changes force a final snapshot even inside the throttle window"
+        );
+        let mut op = agent.db.get_operation(id).unwrap().unwrap();
+        op.state = "COMPLETED".into();
+        crate::operation_diagnostics::retain(&agent, &mut op).unwrap();
+        crate::operation_diagnostics::clear_completed_progress(&agent, &op).unwrap();
+        agent.db.upsert_operation(&op).unwrap();
+        let status = rpc(
+            &agent,
+            "GetOperationStatus",
+            json!({"operation_id":id,"projection":"progress"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["state"], "COMPLETED");
+        assert_eq!(
+            status["progress"]["detail_json"]["deletion"]["phases"][0]["elapsed_ms"],
+            123
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -570,6 +626,20 @@ mod tests {
         let replay = rpc(&agent, "StartDeletion", confirm).await.unwrap();
         assert_eq!(replay["state"], "COMPLETED", "{replay}");
         assert_eq!(replay["operation_id"], accepted["operation_id"]);
+        assert_eq!(replay["progress"]["completed_units"], 1);
+        let id = Uuid::parse_str(accepted["operation_id"].as_str().unwrap()).unwrap();
+        assert!(
+            agent.db.get_operation_progress(id).unwrap().is_none(),
+            "local deletion counters must never be persisted"
+        );
+        let status = rpc(
+            &agent,
+            "GetOperationStatus",
+            json!({"operation_id":id,"projection":"progress"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["progress"]["completed_units"], 1);
         assert!(!path.exists());
         assert!(package.exists());
         assert!(old.exists());

@@ -6,6 +6,8 @@ pub mod checkpoint;
 mod cloud_catalog;
 mod collector;
 mod deletion;
+pub mod docker_upload;
+mod hosted;
 #[cfg(test)]
 mod index_test_support;
 pub mod observer;
@@ -40,10 +42,12 @@ pub struct AgentConfig {
     pub paths: AgentPaths,
     pub home: PathBuf,
     pub user: String,
+    /// Explicit opt-in; VM instances retain observer-driven storage.
+    pub docker_session: Option<LogicalSessionPaths>,
 }
 
 impl AgentConfig {
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self> {
         let state_root = std::env::var("NOLAND_STATE_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(constants::STATE_ROOT));
@@ -58,13 +62,30 @@ impl AgentConfig {
             .ok()
             .and_then(|s| Uuid::parse_str(&s).ok())
             .unwrap_or_else(Uuid::new_v4);
-        Self {
+        let docker_session = match std::env::var("NOLAND_STORAGE_MODE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("observed") => None,
+            Ok("docker-on-demand") => Some(LogicalSessionPaths {
+                home: home.clone(),
+                config: PathBuf::from(std::env::var("XDG_CONFIG_HOME").map_err(|_| {
+                    StateError::Invalid("Docker storage requires XDG_CONFIG_HOME".into())
+                })?),
+                data: PathBuf::from(std::env::var("XDG_DATA_HOME").map_err(|_| {
+                    StateError::Invalid("Docker storage requires XDG_DATA_HOME".into())
+                })?),
+                cache: PathBuf::from(std::env::var("XDG_CACHE_HOME").map_err(|_| {
+                    StateError::Invalid("Docker storage requires XDG_CACHE_HOME".into())
+                })?),
+            }),
+            _ => return Err(StateError::Invalid("Unknown NOLAND_STORAGE_MODE".into())),
+        };
+        Ok(Self {
             instance_id,
             image_id: current_image_id(),
             paths: AgentPaths::from_roots(state_root, run_root),
             home,
             user: std::env::var("USER").unwrap_or_else(|_| "gamer".into()),
-        }
+            docker_session,
+        })
     }
 
     pub fn isolated(root: PathBuf) -> Self {
@@ -74,6 +95,7 @@ impl AgentConfig {
             paths: AgentPaths::from_roots(root.join("state"), root.join("run")),
             home: root.join("home"),
             user: "gamer".into(),
+            docker_session: None,
         }
     }
 }
@@ -97,11 +119,15 @@ pub struct StateAgent {
     pub steam: Mutex<Option<SteamDiscovery>>,
     pub master_key: Mutex<Option<noland_crypto::MasterKey>>,
     pub(crate) deletion_plan: Mutex<Option<deletion::DeletionPlan>>,
+    // Local deletion counters are UI telemetry, not a durable deletion journal.
+    pub(crate) local_deletion_progress: Mutex<Option<(uuid::Uuid, OperationProgress)>>,
     pub(crate) catalog: cloud_catalog::CatalogRefreshes,
     /// Serializes every collector, including synchronous capture/RefreshIndex
     /// flushes, and retains only proof-bearing pending attribution facts.
     pub(crate) collector: Mutex<collector::CollectorState>,
     pub(crate) collector_started: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")]
+    pub(crate) docker_tracking: docker_upload::tracking::Tracking,
     /// Fixture-local coalescing age; None retains the real one-second deadline.
     #[cfg(test)]
     pub(crate) streaming_partial_builder_age: Option<Duration>,
@@ -113,7 +139,12 @@ impl StateAgent {
         let db = StateDb::open(&config.paths.db_path)?;
         let metrics = Metrics::shared();
         let hub = Arc::new(ObserverHub::new(metrics.clone()));
-        let roots = LogicalRootMap::from_home(&config.home);
+        let roots = if let Some(session) = &config.docker_session {
+            docker_upload::validate_session(session, &config.home)?;
+            LogicalRootMap::from_session_paths(session)?
+        } else {
+            LogicalRootMap::from_home(&config.home)
+        };
         Ok(Self {
             config,
             db,
@@ -125,9 +156,12 @@ impl StateAgent {
             steam: Mutex::new(None),
             master_key: Mutex::new(None),
             deletion_plan: Mutex::new(None),
+            local_deletion_progress: Mutex::new(None),
             catalog: cloud_catalog::CatalogRefreshes::default(),
             collector: Mutex::new(collector::CollectorState::default()),
             collector_started: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            docker_tracking: docker_upload::tracking::Tracking::default(),
             #[cfg(test)]
             streaming_partial_builder_age: None,
         })
@@ -193,8 +227,10 @@ impl StateAgent {
             self.db.upsert_operation(&op)?;
         }
         self.collector.lock().require_generation_proofs();
-        for event in noland_observer::bootstrap_from_procfs() {
-            self.hub.inject_process(event);
+        if self.config.docker_session.is_none() {
+            for event in noland_observer::bootstrap_from_procfs() {
+                self.hub.inject_process(event);
+            }
         }
         // Changes made while the observer was offline cannot be inferred from a
         // clean dirty-app list or metadata alone (same-size rewrites can occur).
@@ -217,7 +253,11 @@ impl StateAgent {
     }
 
     fn discover_collected(&self) -> Result<()> {
-        let scan = discover_all(&self.config.home);
+        let scan = if let Some(session) = &self.config.docker_session {
+            noland_discovery::discover_container(&self.config.home, &session.data)
+        } else {
+            discover_all(&self.config.home)
+        };
         for app in &scan.apps {
             self.db.upsert_app(app)?;
             if let Some(root) = derive_owned_install_root(&self.config.home, app) {
@@ -226,6 +266,7 @@ impl StateAgent {
             }
             Metrics::inc(&self.metrics.apps_discovered_total);
         }
+        hosted::index(self)?;
         // Process observation sees paths inside the runtime's mount namespace.
         // Repair indexed identities without changing their IDs or prior backup history.
         for mut app in self.db.list_apps()? {
@@ -464,10 +505,19 @@ impl StateAgent {
     }
 
     pub fn start_observer(&self) {
-        self.observer.start(Arc::clone(&self.hub));
+        if self.config.docker_session.is_some() {
+            self.observer.use_upload_scans();
+        } else {
+            self.observer.start(Arc::clone(&self.hub));
+        }
     }
 
     pub fn spawn_background(self: &Arc<Self>) {
+        if self.config.docker_session.is_some() {
+            #[cfg(target_os = "linux")]
+            docker_upload::tracking::spawn(Arc::downgrade(self));
+            return;
+        }
         collector::spawn_background(self);
     }
 
