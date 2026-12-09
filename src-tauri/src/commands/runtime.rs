@@ -23,7 +23,10 @@ pub async fn get_instance_runtime_status(
             .await?["installed"]
             == true;
         let details = if installed {
-            Some(runtime_manager::run_docker(&connection, instance_id, &["status"]).await?)
+            Some(
+                runtime_manager::run_docker(&connection, instance_id, &["status", "--json"])
+                    .await?,
+            )
         } else {
             None
         };

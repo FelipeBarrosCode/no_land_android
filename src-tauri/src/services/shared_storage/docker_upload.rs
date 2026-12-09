@@ -168,6 +168,42 @@ impl Agent {
     }
 }
 
+pub(crate) async fn library_records(
+    context: &AppContext,
+    rental: u64,
+) -> AppResult<(
+    Vec<agent_handoff::AgentAppRecord>,
+    Vec<agent_handoff::AgentCatalogAppRecord>,
+)> {
+    let agent = Agent::connect(context, rental).await?;
+    let local = agent_handoff::parse_agent_apps(&agent.call("ListApps", json!({})).await?)?;
+    let cloud = async {
+        let (mut profile, key, epoch) = {
+            let state = context.state.read().await;
+            let profile = SharedStorageManager::profile_from_state(&state, None)?;
+            let key =
+                super::provider_profiles::repository_key_from_state(&state, &profile.profile.id)?;
+            let epoch = context.storage_catalog_epoch.load(Ordering::SeqCst);
+            (profile, key, epoch)
+        };
+        super::faststore::authorize(&mut profile, true).await?;
+        let key = zeroize::Zeroizing::new(key);
+        let key = zeroize::Zeroizing::new(hex::encode(&*key));
+        let params = storage_params(&profile, &key, &Uuid::new_v4().to_string())?;
+        let rows = agent.call("ListCloudCatalog", params).await?;
+        check_profile(context, &profile.profile.id, Some(epoch)).await?;
+        agent_handoff::parse_agent_catalog(&rows)
+    }
+    .await;
+    Ok((local, cloud.unwrap_or_default()))
+}
+
+pub(crate) async fn refresh_index(context: &AppContext, rental: u64) -> AppResult<()> {
+    let agent = Agent::connect(context, rental).await?;
+    agent.call("RefreshIndex", json!({})).await?;
+    Ok(())
+}
+
 pub(crate) async fn transfer(
     context: &AppContext,
     rental: u64,

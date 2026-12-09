@@ -321,6 +321,7 @@ fn credentials() -> AppResult<Credentials> {
             KeyUsagePurpose::DigitalSignature,
         ];
         let ca_key = KeyPair::generate()?;
+        let (not_before, not_after) = (ca.not_before, ca.not_after);
         let issuer = ca.self_signed(&ca_key)?;
         let make = |server| -> Result<Identity, rcgen::Error> {
             let names = if server {
@@ -329,8 +330,8 @@ fn credentials() -> AppResult<Credentials> {
                 vec![]
             };
             let mut params = CertificateParams::new(names)?;
-            params.not_before = ca.not_before;
-            params.not_after = ca.not_after;
+            params.not_before = not_before;
+            params.not_after = not_after;
             params.extended_key_usages = vec![if server {
                 ExtendedKeyUsagePurpose::ServerAuth
             } else {
