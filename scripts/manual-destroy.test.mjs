@@ -4,7 +4,7 @@ import test from 'node:test';
 
 const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
 const lifecycle = read('src-tauri/src/services/instance_lifecycle.rs');
-const destroyStart = lifecycle.indexOf('pub async fn destroy_instance(');
+const destroyStart = lifecycle.indexOf('pub(crate) async fn destroy_instance(');
 const backupStart = lifecycle.indexOf('async fn maybe_run_backup_first(', destroyStart);
 const destroy = lifecycle.slice(destroyStart, backupStart);
 const pause = lifecycle.slice(lifecycle.indexOf('pub async fn pause_instance('), destroyStart);
@@ -16,7 +16,9 @@ test('manual destruction reaches the provider without invoking backup or seal, r
   assert.doesNotMatch(destroy, /shared_storage\.settings|shared_storage_profiles/);
   assert.match(destroy, /(?:begin_action|acquire_lock)\(context, instance_id, "destroy"\)|acquire_lock\(instance_id, "destroy"\)/);
   assert.match(destroy, /api_key\.trim\(\)\.is_empty\(\)/);
-  assert.match(destroy, /reconcile_owned_instances/);
+  const provider = destroy.indexOf('vast.destroy_instance(instance_id).await?');
+  assert.ok(provider < destroy.indexOf('teardown_after_confirmation.await'));
+  assert.doesNotMatch(destroy, /reconcile_owned_instances|list_instances\(/);
   assert.match(destroy, /remove_local_wireguard_config/);
 });
 
