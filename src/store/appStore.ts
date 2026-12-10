@@ -439,7 +439,7 @@ async function withFallbackTimeout<T>(
 }
 
 function visibleStorageProviders<T extends { provider?: string | null }>(entries: T[]): T[] {
-  return import.meta.env.DEV ? entries : entries.filter(entry => entry.provider !== "fast_store");
+  return import.meta.env.NOLAND_FASTSTORE_ENABLED ? entries : entries.filter(entry => entry.provider !== "fast_store");
 }
 
 function mapError(error: unknown): string {

@@ -3,7 +3,10 @@ import react from "@vitejs/plugin-react-swc";
 
 const host = process.env.TAURI_DEV_HOST;
 
-export default defineConfig({
+export default defineConfig(({ command, isPreview }) => ({
+  define: {
+    "import.meta.env.NOLAND_FASTSTORE_ENABLED": command === "serve" && !isPreview,
+  },
   plugins: [react()],
   clearScreen: false,
   server: {
@@ -21,4 +24,4 @@ export default defineConfig({
     minify: !process.env.TAURI_DEBUG ? "esbuild" : false,
     sourcemap: !!process.env.TAURI_DEBUG
   }
-});
+}));
